@@ -1,15 +1,16 @@
 # ⚡ anyshake-spsc-bridge
 
-### **Non-Intrusive Rust/ARM64 Companion for AnyShake Observer: Lock-Free SPSC Ingestion, Streaming PPSD (NLNM/NHNM), Nakamura HVSR & 6-Channel Polarization Analysis across the 0.5–27 Hz Passband**
+### **Non-Intrusive Rust/ARM64 Companion for AnyShake Observer: Lock-Free SPSC Ingestion, Streaming PPSD (NLNM/NHNM), Nakamura HVSR & 6-Channel Polarization Analysis across the 0.5-27 Hz Passband**
 
 ![Platform](https://img.shields.io/badge/PLATFORM-ARM64_LINUX_%7C_APPLE_SILICON-black?style=for-the-badge&logo=linux)
 ![Rust](https://img.shields.io/badge/RUST-1.75%2B-orange?style=for-the-badge&logo=rust)
 ![Passband](https://img.shields.io/badge/PASSBAND-0.5--27_Hz_%7C_6--CH-008080?style=for-the-badge)
 ![STA/LTA](https://img.shields.io/badge/STA%2FLTA-O%281%29_PER_SAMPLE_%7C_NO_HEAP-brightgreen?style=for-the-badge)
-![Status](https://img.shields.io/badge/STATUS-PHASE_0_COMPLETE_%7C_AWAITING_HARDWARE-orange?style=for-the-badge)
+![Status](https://img.shields.io/badge/STATUS-v0.2_INGESTION_%2B_TRIGGER_TESTED_%7C_AWAITING_HARDWARE-orange?style=for-the-badge)
 ![License](https://img.shields.io/badge/LICENSE-MIT-blue?style=for-the-badge)
+[![CI](https://github.com/Nayan991111/anyshake-spsc-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/Nayan991111/anyshake-spsc-bridge/actions/workflows/ci.yml)
 
-> **Deployment Status:** `Phase 0 Complete — Phase 1 Station Commissioning Pending Hardware Arrival` — *AnyShake Explorer (E-C111G) evaluation unit to be installed on Pier A-01 at the Bengal Basin Coastal Seismic Station (Purba Medinipur, West Bengal, India) for the Phase 1 10-day baseline evaluation agreed with the AnyShake Team.*
+> **Deployment Status:** `v0.2: Forwarder ingestion, continuity audit and trigger path built and verified against upstream, SciPy and ObsPy`. *AnyShake Explorer (E-C111G) evaluation unit shipped; Phase 1 station commissioning and the 10-day baseline evaluation agreed with the AnyShake Team follow on arrival.*
 
 `anyshake-spsc-bridge` is an optional, **downstream companion daemon** written in **Rust** for the [**AnyShake Project**](https://anyshake.org/) by SensePlex Limited. It attaches to **AnyShake Observer's TCP Forwarder Service** on `127.0.0.1` and **does not modify, replace or duplicate** any Observer service (SeedLink, Archiver, MiniSEED, QuakeSense, TCP Forwarder, Nexus). Observer remains the core station server; this crate adds four capabilities on top of it:
 
@@ -20,29 +21,31 @@
 
 ---
 
-## 🏗️ Non-Intrusive Companion Architecture (0.5–27 Hz Nominal Passband)
+## 🏗️ Non-Intrusive Companion Architecture (0.5-27 Hz Nominal Passband)
 
 ```mermaid
 flowchart LR
-    A["AnyShake Explorer<br/>E-C111G<br/>3-ch geophone + 3-ch MEMS accel<br/>0.5–27 Hz nominal · GNSS ±1 ms"] -->|"RS-232 / RS-485"| B["AnyShake Observer<br/>core station server<br/>(unmodified)"]
+    A["AnyShake Explorer<br/>E-C111G<br/>3-ch geophone + 3-ch MEMS accel<br/>0.5-27 Hz nominal · GNSS ±1 ms"] -->|"RS-232 / RS-485"| B["AnyShake Observer<br/>core station server<br/>(unmodified)"]
     B -->|"SeedLink · web dashboard"| P["Public live feed<br/>anyshake.org station listing"]
-    B -->|"TCP Forwarder · 127.0.0.1"| C["Forwarder frame parser"]
-    C -->|"try_push"| D{{"SPSC lock-free ring buffer<br/>64 B cache-line padded"}}
-    D -->|"try_pop"| E["Welch PPSD vs NLNM/NHNM<br/>+ HVSR · SESAME criteria"]
-    D -->|"try_pop"| S["STA/LTA trigger<br/>O(1) running-sum update"]
-    S -->|"candidate onset"| Q["Polarization gate<br/>rectilinearity · Z–R coherence"]
-    D -->|"try_pop"| W[("mmap circular WAL<br/>flash-wear batched")]
+    B -->|"TCP Forwarder · :30000"| C["Reader thread<br/>line framing · XOR checksum"]
+    C -->|"push (never blocks)"| D{{"SPSC ring, 256 blocks<br/>128 B padded cursors"}}
+    D -->|"pop"| H["Continuity audit<br/>gaps · overlaps · completeness"]
+    H --> F["Causal HP 0.5 Hz (order 4)<br/>+ 50/100 Hz notches"]
+    F --> S["Classic STA/LTA<br/>+ on/off hysteresis"]
+    S -->|"candidate onset"| Q["Polarization gate<br/>rectilinearity · Z-R coherence"]
+    H --> E["Welch PPSD vs NLNM/NHNM<br/>+ HVSR · SESAME criteria"]
+    D -->|"pop"| W[("mmap circular WAL<br/>flash-wear batched")]
     W -->|"replay on WAN restore"| K["Apache Kafka (KRaft)<br/>→ TimescaleDB / remote archive"]
 
     classDef done fill:#dafbe1,stroke:#1a7f37,stroke-width:2px,color:#0b3d17
     classDef planned fill:#f6f8fa,stroke:#8c959f,stroke-width:1.5px,stroke-dasharray:5 3,color:#24292f
     classDef external fill:#ddf4ff,stroke:#0969da,stroke-width:1.5px,color:#0a3069
-    class D,S done
-    class C,E,Q,W,K planned
+    class C,D,H,F,S done
+    class E,Q,W,K planned
     class A,B,P external
 ```
 
-**Legend:** 🟩 solid green = implemented in `src/main.rs` · ⬜ dashed grey = specified, scheduled for Phase 1 or 2 · 🟦 blue = AnyShake hardware and software (upstream, unmodified).
+**Legend:** 🟩 solid green = implemented and tested in `src/` · ⬜ dashed grey = specified, scheduled for Phase 1 or 2 · 🟦 blue = AnyShake hardware and software (upstream, unmodified).
 
 ---
 
@@ -50,18 +53,49 @@ flowchart LR
 
 | Module | Status | Phase | Location |
 |---|---|---|---|
-| SPSC lock-free ring buffer, `#[repr(align(64))]` head/tail padding, Acquire/Release ordering | ✅ Implemented | 0 | `src/main.rs` |
-| O(1) running-sum STA/LTA trigger (3-component energy) | ✅ Implemented | 0 | `src/main.rs` |
-| TCP Forwarder frame parser (GNSS timestamps preserved, never re-stamped) | 🔲 Specified | 1 | — |
-| Streaming McNamara & Buland PPSD vs Peterson NLNM/NHNM | 🔲 Specified | 1 | — |
-| Nakamura HVSR with SESAME reliability criteria | 🔲 Specified | 1 | — |
-| Polarization covariance gate (rectilinearity, Z–R coherence) | 🔲 Specified | 2 | — |
-| `mmap` circular WAL + deterministic Kafka replay | 🔲 Specified | 2 | — |
-| `anyshake-hil-bench` synthetic TCP Forwarder replay suite | 🔲 Specified | 2 | — |
+| Observer TCP Forwarder protocol: zero-allocation parser, XOR checksum check, byte-exact encoder, segment-safe line framer | ✅ Implemented | 1 | `src/forwarder.rs` |
+| Wait-free SPSC ring: split `Producer`/`Consumer` handles, compile-time power-of-two capacity, cached remote cursors, 128 B padding on x86-64/AArch64 | ✅ Implemented | 0 | `src/ring.rs` |
+| Per-channel continuity audit in exact integer `ms × fs` units (gap / overlap / completeness) | ✅ Implemented | 1 | `src/continuity.rs` |
+| Causal Butterworth (bilinear, prewarped SOS) and `iirnotch`-equivalent mains notches | ✅ Implemented | 1 | `src/filter.rs` |
+| Classic STA/LTA (compensated O(1) sums, no start-up ratio), recursive STA/LTA (Withers et al. 1998), on/off hysteresis | ✅ Implemented | 1 | `src/trigger.rs` |
+| Two-thread station pipeline with reconnect and capped backoff; GNSS timestamps preserved, never re-stamped | ✅ Implemented | 1 | `src/pipeline.rs`, `src/main.rs` |
+| Mock Observer and deterministic synthetic seismograms (hardware-free testing) | ✅ Implemented | 1 | `src/synth.rs`, `examples/mock_observer.rs` |
+| Streaming McNamara & Buland PPSD vs Peterson NLNM/NHNM | 🔲 Specified | 1 | not yet |
+| Nakamura HVSR with SESAME reliability criteria | 🔲 Specified | 1 | not yet |
+| Polarization covariance gate (rectilinearity, Z-R coherence) | 🔲 Specified | 2 | not yet |
+| `mmap` circular WAL + deterministic Kafka replay | 🔲 Specified | 2 | not yet |
+
+### Quick start (no hardware needed)
 
 ```bash
-cargo build --release && ./target/release/anyshake-spsc-bridge
+cargo test --release                                   # unit, reference and end-to-end tests
+cargo run --release --example mock_observer -- --speed 10 &   # protocol-exact stand-in for Observer on :30000
+cargo run --release -- --once                          # attach, trigger on EHZ, print the continuity audit
+cargo run --release --example bench                    # parse, DSP, ring and loopback measurements
 ```
+
+On the station host, point it at Observer's Forwarder (enabled by default on `localhost:30000`):
+
+```bash
+./target/release/anyshake-spsc-bridge --addr 127.0.0.1:30000 --channels EHZ --on 3.5 --off 1.5
+```
+
+---
+
+## 🧪 Verification
+
+| Claim | Evidence | Result |
+|---|---|---|
+| Parser and encoder match Observer exactly | Nine lines produced by Observer's own formatter (`forwarder/start.go` @ `1b42816`): 6-channel packet, `i32::MIN/MAX`, empty location code, epoch 0 | All parse; all re-encode **byte for byte** |
+| Framer survives TCP segmentation | Same stream fed in 1, 2, 3, 7, 64 and 1500-byte segments into buffers from exactly-one-line upward | Identical line sequence every time; overlong lines dropped once and resynchronised |
+| Filters match SciPy | `butter(4, 0.5, 'hp')`, `butter(3, 20, 'lp')`, `iirnotch(50, 30)` at 250 SPS: response at 13 frequencies and 5000-sample output | Worst deviation **4×10⁻¹³ of full scale** |
+| STA/LTA matches ObsPy | `classic_sta_lta`, `recursive_sta_lta`, `trigger_onset` on a 12 000-sample synthetic trace generated bit-identically in Rust and Python | Characteristic functions **identical**; picks identical |
+| No start-up false trigger | Constant input for one LTA window | No ratio before the LTA window fills (v0.1 returned 10.0 on sample 1) |
+| No long-run drift | 21.6 M samples (24 h at 250 SPS) alternating 10⁶ / 10⁻³ amplitude | Ratio exact to 10⁻⁹; with uncompensated sums it collapses to 0 |
+| End-to-end over real TCP | Mock Observer, 6 ch × 250 SPS, 120 s, event at 60 s; then with one missing packet and one corrupted line | One trigger at 60.0-60.25 s; gaps counted to the exact sample; 1 checksum error; 0 ring overflows |
+| Tests are not vacuous | Mutations: wrong Butterworth Q, warm-up gate removed, compensation removed | Each mutation fails the suite |
+
+Reference data are regenerated with `python3 tools/gen_reference.py > tests/data/reference.txt` (NumPy, SciPy, ObsPy); CI needs no Python.
 
 ---
 
@@ -83,7 +117,7 @@ This follows Nakamura (1989), computed on the velocity channels:
 ```
 
 * **Reliability criteria:** peaks are accepted or rejected using the SESAME (2004) criteria for window count, peak stability, and the f₀ standard deviation.
-* **Isolating building sway:** calm nocturnal windows (01:00–04:00 IST) are compared against high-wind windows. Peaks that are horizontal-dominant and scale with wind speed are classed as structural sway modes of the RCC frame, not ground response. The expected range is about 2–5 Hz for a low-rise frame, and the actual values will be measured during commissioning, not assumed.
+* **Isolating building sway:** calm nocturnal windows (01:00-04:00 IST) are compared against high-wind windows. Peaks that are horizontal-dominant and scale with wind speed are classed as structural sway modes of the RCC frame, not ground response. The expected range is about 2-5 Hz for a low-rise frame, and the actual values will be measured during commissioning, not assumed.
 
 ### 3. Three-Component Polarization
 * **Covariance matrix:** a complex 3×3 cross-spectral covariance is built from the analytic signal, following Vidale (1986). It is computed separately for the velocity triad (EHZ/EHN/EHE) and the acceleration triad (ENZ/ENN/ENE).
@@ -93,7 +127,7 @@ This follows Nakamura (1989), computed on the velocity channels:
   R \;=\; 1 - \frac{\lambda_{2} + \lambda_{3}}{2\,\lambda_{1}}
   ```
 
-* **Vertical–radial coherence:** magnitude-squared coherence identifies retrograde Rayleigh-wave energy. The classification gate is γ² > 0.70 together with a stable phase lag of about 90°.
+* **Vertical-radial coherence:** magnitude-squared coherence identifies retrograde Rayleigh-wave energy. The classification gate is γ² > 0.70 together with a stable phase lag of about 90°.
 
   ```math
   \gamma^{2}_{ZR}(f) \;=\; \frac{|G_{ZR}(f)|^{2}}{G_{ZZ}(f)\,G_{RR}(f)}
@@ -101,27 +135,27 @@ This follows Nakamura (1989), computed on the velocity channels:
 
 ### 4. Filtering and Triggering
 * **Real-time trigger path:** a **causal** 4th-order Butterworth high-pass at f<sub>c</sub> = 0.5 Hz, plus narrowband IIR notches at 50 Hz mains and identified mechanical harmonics. Zero-phase forward-backward filtering is non-causal, so it can't run sample by sample in real time. It is used only in windowed offline analyses.
-* **STA/LTA:** the implemented trigger maintains running window sums, so each 3-component sample costs O(1) with no heap allocation:
+* **STA/LTA:** each conditioned sample y<sub>n</sub> (or 3-component energy Z²+N²+E² via `update_energy`) updates two window sums in O(1):
 
 ```math
-e_n = Z_n^{2} + N_n^{2} + E_n^{2}, \qquad
-\mathrm{STA}_n = \mathrm{STA}_{n-1} + \frac{e_n - e_{n-N_s}}{N_s}, \qquad
+\mathrm{STA}_n = \mathrm{STA}_{n-1} + \frac{y_n^{2} - y_{n-N_s}^{2}}{N_s}, \qquad
+\mathrm{LTA}_n = \mathrm{LTA}_{n-1} + \frac{y_n^{2} - y_{n-N_l}^{2}}{N_l}, \qquad
 \eta_n = \frac{\mathrm{STA}_n}{\mathrm{LTA}_n}
 ```
 
-The default windows are N<sub>s</sub> = 250 (1 s) and N<sub>l</sub> = 2500 (10 s) at 250 SPS. Candidates exceeding η are passed to the polarization gate before any alert is raised.
+The sums are Neumaier-compensated, so adding and removing tens of millions of terms does not accumulate rounding error, and no ratio is reported until the long window is full. Defaults: N<sub>s</sub> = 1 s, N<sub>l</sub> = 10 s, on/off thresholds 3.5 / 1.5 with ObsPy `trigger_onset` semantics. A data gap closes any open trigger at the last good sample and restarts filter state and warm-up rather than bridging the hole. The recursive (exponentially weighted) variant of Withers et al. (1998) is also provided. In Phase 2, candidates are passed to the polarization gate before any alert is raised.
 
 ---
 
-## 🎯 Frequency-Band Scope (Aligned to the 0.5–27 Hz Nominal Response)
+## 🎯 Frequency-Band Scope (Aligned to the 0.5-27 Hz Nominal Response)
 
 | Band | Target Signal | Primary Channels | Claim Level |
 |---|---|---|---|
-| 1.0–20 Hz | Local and regional P/S arrivals (Bengal Basin, Shillong Plateau, Himalayan arc, northern Andaman–Sumatra) | EHZ, EHN, EHE | Primary |
-| ~2–12 Hz | RCC frame sway and torsional modes (HVSR, structural health monitoring) | All 6 channels | Primary |
-| 0.5–2.5 Hz | Short-period coastal and shelf microseisms (Northern Bay of Bengal, site < 35 km inland) | EHZ | Primary |
-| 0.2–0.5 Hz | Secondary-microseism roll-off during cyclonic swell | EHZ | Conditional on SNR: water-level-regularized response deconvolution, no primary claims |
-| 0.05–0.15 Hz | Primary microseisms | — | Out of scope (requires a long-period broadband vault sensor) |
+| 1.0-20 Hz | Local and regional P/S arrivals (Bengal Basin, Shillong Plateau, Himalayan arc, northern Andaman-Sumatra) | EHZ, EHN, EHE | Primary |
+| ~2-12 Hz | RCC frame sway and torsional modes (HVSR, structural health monitoring) | All 6 channels | Primary |
+| 0.5-2.5 Hz | Short-period coastal and shelf microseisms (Northern Bay of Bengal, site < 35 km inland) | EHZ | Primary |
+| 0.2-0.5 Hz | Secondary-microseism roll-off during cyclonic swell | EHZ | Conditional on SNR: water-level-regularized response deconvolution, no primary claims |
+| 0.05-0.15 Hz | Primary microseisms | not yet | Out of scope (requires a long-period broadband vault sensor) |
 
 **External validation sources:**
 * **Seismic arrivals:** NCS India, IRIS/EarthScope FDSN and GEOFON (GFZ), using iasp91 and ak135 travel times.
@@ -136,33 +170,36 @@ The default windows are N<sub>s</sub> = 250 (1 s) and N<sub>l</sub> = 2500 (10 s
 |---|---|---|---|
 | **4.1** Sample timestamp accuracy | Explorer GNSS / acquisition | ±1 ms vs UTC | Hardware specification; verified in the Phase 1 report |
 | **4.2** Device protocol framing + transport | Explorer → Observer → network | ~100 ms framing + ~1 ms localhost / ~50 ms WAN | Upstream; **cannot be reduced by downstream software** |
-| **4.3a** SPSC producer → consumer handoff | This crate | < 1 µs one-way, i.e. < 0.025% of the 4 ms sample interval at 250 SPS | Ping-pong benchmark of `src/main.rs` on an x86-64 VM: ~6 ns single-thread push+pop, ~0.3 µs cross-core one-way. The station ARM64 SBC figure will be published in Phase 1 |
-| **4.3b** IIR + STA/LTA + covariance/PSD update | This crate | ~180 µs | Design target |
-| **4.3c** WAL write + Kafka serialization | This crate | ~240 µs | Design target |
-| **4.3** End-to-end downstream path | This crate | 0.42 ms median · < 0.85 ms p99 | Design target, to be reported in Phase 1/2 |
+| **4.3a** Parse one 100 ms packet line (25 samples) | This crate | 0.28-0.31 µs | Measured, `examples/bench.rs` |
+| **4.3b** SPSC handoff, reader → DSP thread | This crate | 0.33-0.40 µs (8 B) · ~1 µs (4 KiB packet block) one-way | Measured, cross-core ping-pong |
+| **4.3c** HP + 2 notches + STA/LTA + hysteresis | This crate | 11-17 ns per sample, ≈ 0.4 µs per 25-sample packet | Measured |
+| **4.3** Downstream path for one packet | This crate | **≈ 2 µs**, i.e. ~0.002% of the ~100 ms packet period | Sum of the above |
+| **4.3d** WAL write + Kafka serialization | This crate | not yet | Phase 2, not built |
 
-The system-level benefit is **not** earlier wall-clock arrival, since 4.2 dominates. The benefit is **deterministic tail latency**, meaning no garbage-collection or disk-flush pauses. Design targets, all pending measurement on the station SBC:
+All figures above are from a 2-vCPU x86-64 cloud VM; the station host figure is reported in Phase 1. The system-level benefit is **not** earlier wall-clock arrival, since 4.2 dominates by five orders of magnitude. The benefit is **deterministic tail latency** and headroom on a small edge host:
 
-| Metric | Target | Measurement Method |
+| Metric | Result | Basis |
 |---|---|---|
-| Resident memory (RSS) | < 4 MB | `/proc/<pid>/status` VmRSS over 10 days |
-| CPU on ARM64 SBC | < 1% | `pidstat` 1 s sampling, 6 channels @ 250 SPS |
-| Processing p99 latency | < 0.85 ms | HDR histogram per frame, monotonic clock |
-| Urban false-trigger reduction | > 70% vs single-channel STA/LTA | Manually reviewed trigger catalog, same 10-day window |
-| Frames dropped across WAN outage | 0 | Sequence-gap audit after forced link-down replay |
+| Peak resident memory of the daemon | **3.77 MB** (VmHWM) | Measured while processing a 6-channel stream |
+| CPU at 6 ch × 250 SPS, 3 channels triggered | ≈ 0.003% of one core | From the per-line and per-sample costs above |
+| Ring overflows when paced at 1×-2000× real time | **0** | Mock Observer, 6 ch, 60-120 s per run |
+| Ring overflows under an unpaced flood (~2000-5000× real time) | Non-zero, counted | By design the reader drops and counts rather than stalling; Observer disconnects clients that stall |
+| Urban false-trigger reduction | Target > 70% vs single-channel STA/LTA | Phase 2 (polarization gate); manually reviewed 10-day catalog |
+| Frames dropped across WAN outage | Target 0 | Phase 2 (WAL); sequence-gap audit after forced link-down replay |
 
 ---
 
 ## 🗺️ Phased Collaboration Roadmap (Agreed Phase 1 Gate)
 
-- [x] **Phase 0 (Completed):** A 64-byte cache-line-aligned SPSC ring buffer and an O(1) STA/LTA trigger are implemented in Rust (`src/main.rs`, MIT). The 0.5 Hz causal high-pass and the PPSD/HVSR processing chain are specified.
+- [x] **Phase 0 (Completed):** SPSC ring buffer and O(1) STA/LTA prototype.
+- [x] **Phase 1 software, ingestion and trigger path (v0.2):** Forwarder protocol, continuity audit, causal conditioning and STA/LTA, verified against Observer, SciPy and ObsPy, with a mock Observer for hardware-free testing.
 - [ ] **Phase 1 Gate (Station Commissioning & 10-Day Baseline Report):**
-  - [ ] Physical bolt-down installation of the AnyShake Explorer full station on Pier A-01, with low-ripple 9–12 V DC supply.
+  - [ ] Physical bolt-down installation of the AnyShake Explorer full station on Pier A-01, with low-ripple 9-12 V DC supply.
   - [ ] A stable, 24/7 publicly accessible live AnyShake Observer webpage and real-time waveform feed for featuring on [anyshake.org](https://anyshake.org/).
   - [ ] At least 10 consecutive days of uninterrupted monitoring and data-quality evaluation.
   - [ ] An **Initial Technical Report** to the AnyShake Team covering:
     - station uptime, RS-232/RS-485 link stability and waveform continuity;
-    - 0.5–27 Hz PPSD against NLNM/NHNM, for day/night and calm/windy periods;
+    - 0.5-27 Hz PPSD against NLNM/NHNM, for day/night and calm/windy periods;
     - a 6-channel HVSR baseline of Pier A-01;
     - GNSS ±1 ms timing accuracy and clock drift.
 - [ ] **Phase 2 (Scope Agreed Jointly after Phase 1 Evaluation):** The polarization gate, `mmap` WAL with Kafka replay, the `anyshake-hil-bench` replay suite, and open coastal Bengal Basin noise-floor and microseism datasets with a pre-print (`arXiv physics.geo-ph / cs.DC`).
@@ -179,7 +216,7 @@ The system-level benefit is **not** earlier wall-clock arrival, since 4.2 domina
 | **Instrument** | AnyShake Explorer E-C111G: 3-ch 4.5 Hz velocity geophone (EHZ/EHN/EHE) + 3-ch MEMS accelerometer (ENZ/ENN/ENE) |
 | **Channel codes** | `EH?` / `EN?` at < 250 SPS. Strict SEED band code at 250 SPS is `D` (≥ 250 to < 1000 SPS, short-period), i.e. `DH?` / `DN?` |
 | **Timing** | GNSS-disciplined, ±1 ms UTC |
-| **Power** | Rooftop solar PV + 24 V Exide Solatubular UPS bank |
+| **Power** | Low-ripple 9-12 V DC to the instrument with battery backup; the as-built configuration and its measured uptime are documented in the Phase 1 report |
 | **Site network** | Fiber broadband; reachability independently measured by [RIPE Atlas probe #1018718](https://atlas.ripe.net/probes/1018718/) |
 | **Operator** | **Nayan Pandit**, UG Computer Science Researcher, Indian Institute of Technology (IIT) |
 
@@ -195,8 +232,10 @@ The system-level benefit is **not** earlier wall-clock arrival, since 4.2 domina
 ## 📚 References
 
 1. Peterson, J. (1993). *Observations and modeling of seismic background noise.* USGS Open-File Report 93-322.
-2. McNamara, D. E., & Buland, R. P. (2004). Ambient noise levels in the continental United States. *BSSA*, 94(4), 1517–1527.
-3. Nakamura, Y. (1989). A method for dynamic characteristics estimation of subsurface using microtremor on the ground surface. *QR of RTRI*, 30(1), 25–33.
+2. McNamara, D. E., & Buland, R. P. (2004). Ambient noise levels in the continental United States. *BSSA*, 94(4), 1517-1527.
+3. Nakamura, Y. (1989). A method for dynamic characteristics estimation of subsurface using microtremor on the ground surface. *QR of RTRI*, 30(1), 25-33.
 4. SESAME European Research Project (2004). *Guidelines for the implementation of the H/V spectral ratio technique on ambient vibrations.* WP12, Deliverable D23.12.
-5. Vidale, J. E. (1986). Complex polarization analysis of particle motion. *BSSA*, 76(5), 1393–1405.
-6. Jurkevics, A. (1988). Polarization analysis of three-component array data. *BSSA*, 78(5), 1725–1743.
+5. Vidale, J. E. (1986). Complex polarization analysis of particle motion. *BSSA*, 76(5), 1393-1405.
+6. Jurkevics, A. (1988). Polarization analysis of three-component array data. *BSSA*, 78(5), 1725-1743.
+7. Withers, M., Aster, R., Young, C., Beiriger, J., Harris, M., Moore, S., & Trujillo, J. (1998). A comparison of select trigger algorithms for automated global seismic phase and event detection. *BSSA*, 88(1), 95-106.
+8. Neumaier, A. (1974). Rundungsfehleranalyse einiger Verfahren zur Summation endlicher Summen. *ZAMM*, 54(1), 39-51.
