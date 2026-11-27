@@ -1,0 +1,469 @@
+//! Two-thread station pipeline.
+//!
+//! ```text
+//! Observer Forwarder --TCP--> reader thread --SPSC ring--> DSP thread --> events
+//!                             (frame, parse,               (continuity audit,
+//!                              checksum, push)              HP + mains notch,
+//!                                                           STA/LTA, hysteresis)
+//! ```
+//!
+//! The reader never waits on the DSP thread: Observer disconnects a client
+//! whose subscription queue overflows, so a full ring is counted as an
+//! overflow and the block is dropped rather than stalling the socket.
+
+use crate::continuity::{Continuity, ContinuityTracker};
+use crate::filter::{butterworth, mains_notches, Band, Sos};
+use crate::forwarder::{parse_line, Frame, LineFramer, ParseError, CMD_REALTIME_ON};
+use crate::ring::{self, Consumer, Producer};
+use crate::trigger::{ClassicStaLta, Hysteresis, Transition};
+use std::collections::BTreeMap;
+use std::io::{self, Read, Write};
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+/// Largest packet the pipeline accepts, in samples per channel.
+/// One-second events at 1000 SPS fit.
+pub const MAX_SAMPLES: usize = 1024;
+/// Ring capacity in blocks: about 40 s of 6-channel realtime traffic.
+pub const RING_BLOCKS: usize = 256;
+/// Longest Forwarder line accepted, in bytes.
+pub const MAX_LINE: usize = 16 * 1024;
+
+/// One parsed channel packet as it travels through the ring.
+#[derive(Clone, Copy)]
+pub struct Block {
+    code: [u8; 8],
+    code_len: u8,
+    /// UTC time of the first sample, Unix ms.
+    pub t0_ms: i64,
+    /// Sample rate in SPS.
+    pub fs: u32,
+    /// Valid samples in `data`.
+    pub len: u16,
+    /// Raw counts.
+    pub data: [i32; MAX_SAMPLES],
+}
+
+impl Block {
+    fn empty() -> Self {
+        Self {
+            code: [0; 8],
+            code_len: 0,
+            t0_ms: 0,
+            fs: 0,
+            len: 0,
+            data: [0; MAX_SAMPLES],
+        }
+    }
+
+    /// SEED channel code.
+    pub fn channel(&self) -> &str {
+        core::str::from_utf8(&self.code[..usize::from(self.code_len)]).unwrap_or("?")
+    }
+
+    /// Valid samples.
+    pub fn samples(&self) -> &[i32] {
+        &self.data[..usize::from(self.len)]
+    }
+}
+
+/// Detector and conditioning settings.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Observer Forwarder address, e.g. `127.0.0.1:30000`.
+    pub addr: String,
+    /// Ask Observer for per-packet (realtime) events instead of 1 s events.
+    pub realtime: bool,
+    /// Channels that run the trigger; continuity is audited on all channels.
+    pub trigger_channels: Vec<String>,
+    /// STA window in seconds.
+    pub sta_s: f64,
+    /// LTA window in seconds.
+    pub lta_s: f64,
+    /// Trigger-on ratio.
+    pub on: f64,
+    /// Trigger-off ratio.
+    pub off: f64,
+    /// High-pass corner in Hz (causal Butterworth).
+    pub highpass_hz: f64,
+    /// High-pass order.
+    pub highpass_order: usize,
+    /// Mains frequency to notch, with harmonics below Nyquist.
+    pub mains_hz: Option<f64>,
+    /// Notch quality factor.
+    pub notch_q: f64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            addr: format!("127.0.0.1:{}", crate::forwarder::DEFAULT_PORT),
+            realtime: true,
+            trigger_channels: vec!["EHZ".into()],
+            sta_s: 1.0,
+            lta_s: 10.0,
+            on: 3.5,
+            off: 1.5,
+            highpass_hz: 0.5,
+            highpass_order: 4,
+            mains_hz: Some(50.0),
+            notch_q: 30.0,
+        }
+    }
+}
+
+/// Something the DSP thread reports.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// Trigger opened.
+    TriggerOn {
+        /// Channel code.
+        channel: String,
+        /// Onset time, Unix ms.
+        at_ms: f64,
+    },
+    /// Trigger closed.
+    TriggerOff {
+        /// Channel code.
+        channel: String,
+        /// Onset time, Unix ms.
+        on_ms: f64,
+        /// Last sample at or above the off threshold, Unix ms.
+        off_ms: f64,
+        /// Largest STA/LTA ratio while open.
+        peak_ratio: f64,
+    },
+    /// Samples missing before a packet.
+    Gap {
+        /// Channel code.
+        channel: String,
+        /// Start of the packet after the gap, Unix ms.
+        at_ms: i64,
+        /// Missing samples.
+        samples: i64,
+    },
+    /// Samples received twice.
+    Overlap {
+        /// Channel code.
+        channel: String,
+        /// Start of the repeated packet, Unix ms.
+        at_ms: i64,
+        /// Repeated samples.
+        samples: i64,
+    },
+}
+
+/// Counters shared by both threads.
+#[derive(Debug, Default)]
+pub struct Stats {
+    /// Bytes read from the socket.
+    pub bytes: AtomicU64,
+    /// Lines parsed successfully.
+    pub lines_ok: AtomicU64,
+    /// Lines with a checksum mismatch.
+    pub checksum_errors: AtomicU64,
+    /// Lines rejected for any other reason.
+    pub parse_errors: AtomicU64,
+    /// Lines longer than the framer buffer.
+    pub overlong_lines: AtomicU64,
+    /// Blocks dropped because the ring was full.
+    pub ring_overflows: AtomicU64,
+    /// Blocks processed by the DSP thread.
+    pub blocks_processed: AtomicU64,
+}
+
+/// End-of-run summary.
+#[derive(Debug, Clone)]
+pub struct Report {
+    /// Final counter values: ok, checksum, parse, overlong, overflow, processed.
+    pub lines_ok: u64,
+    /// Checksum mismatches.
+    pub checksum_errors: u64,
+    /// Other parse errors.
+    pub parse_errors: u64,
+    /// Overlong lines.
+    pub overlong_lines: u64,
+    /// Ring overflows.
+    pub ring_overflows: u64,
+    /// Blocks processed.
+    pub blocks_processed: u64,
+    /// Continuity audit per channel.
+    pub continuity: BTreeMap<String, ContinuityTracker>,
+}
+
+/// UTC time of sample `index` within a contiguous segment that started at
+/// sample `base.0` with timestamp `base.1` ms.
+fn index_to_ms(base: (u64, i64), fs: u32, index: u64) -> f64 {
+    base.1 as f64 + (index - base.0) as f64 * 1000.0 / f64::from(fs)
+}
+
+struct ChannelState {
+    fs: u32,
+    conditioner: Option<Sos>,
+    detector: Option<(ClassicStaLta, Hysteresis)>,
+    continuity: ContinuityTracker,
+    index: u64,
+    segment_base: (u64, i64),
+    open: Option<(f64, f64)>, // (onset ms, peak ratio)
+}
+
+impl ChannelState {
+    fn new(cfg: &Config, code: &str, fs: u32) -> io::Result<Self> {
+        let fsf = f64::from(fs);
+        let triggers = cfg.trigger_channels.iter().any(|c| c == code);
+        let invalid =
+            |e: &dyn std::fmt::Display| io::Error::new(io::ErrorKind::InvalidInput, e.to_string());
+        let (conditioner, detector) = if triggers {
+            let mut sections =
+                butterworth(cfg.highpass_order, Band::HighPass, cfg.highpass_hz, fsf)
+                    .map_err(|e| invalid(&e))?;
+            if let Some(m) = cfg.mains_hz {
+                sections.extend(mains_notches(m, cfg.notch_q, fsf).map_err(|e| invalid(&e))?);
+            }
+            let nsta = (cfg.sta_s * fsf).round() as usize;
+            let nlta = (cfg.lta_s * fsf).round() as usize;
+            let sta = ClassicStaLta::new(nsta, nlta).map_err(|e| invalid(&e))?;
+            let hyst = Hysteresis::new(cfg.on, cfg.off).map_err(|e| invalid(&e))?;
+            (Some(Sos::new(sections)), Some((sta, hyst)))
+        } else {
+            (None, None)
+        };
+        Ok(Self {
+            fs,
+            conditioner,
+            detector,
+            continuity: ContinuityTracker::default(),
+            index: 0,
+            segment_base: (0, 0),
+            open: None,
+        })
+    }
+
+    /// Ends the current contiguous segment: closes any open trigger at the
+    /// last good sample and restarts filters and detector warm-up.
+    fn break_segment(&mut self, code: &str, sink: &mut dyn FnMut(Event)) {
+        let (base, fs) = (self.segment_base, self.fs);
+        if let Some((sta, hyst)) = self.detector.as_mut() {
+            if let Some(t) = hyst.finish() {
+                let (on_ms, peak) = self.open.take().unwrap_or((0.0, 0.0));
+                let off_ms = index_to_ms(base, fs, t.off);
+                sink(Event::TriggerOff {
+                    channel: code.into(),
+                    on_ms,
+                    off_ms,
+                    peak_ratio: peak,
+                });
+            }
+            sta.reset();
+        }
+        if let Some(c) = self.conditioner.as_mut() {
+            c.reset();
+        }
+    }
+
+    fn process(&mut self, block: &Block, sink: &mut dyn FnMut(Event)) {
+        let code = block.channel();
+        let verdict = self
+            .continuity
+            .observe(block.t0_ms, block.fs, usize::from(block.len));
+        match verdict {
+            Continuity::Contiguous | Continuity::Unresolvable => {}
+            Continuity::First | Continuity::RateChange => {
+                self.segment_base = (self.index, block.t0_ms);
+            }
+            Continuity::Gap { samples } => {
+                sink(Event::Gap {
+                    channel: code.into(),
+                    at_ms: block.t0_ms,
+                    samples,
+                });
+                self.break_segment(code, sink);
+                self.segment_base = (self.index, block.t0_ms);
+            }
+            Continuity::Overlap { samples } => {
+                sink(Event::Overlap {
+                    channel: code.into(),
+                    at_ms: block.t0_ms,
+                    samples,
+                });
+                return; // never feed repeated samples to the detector
+            }
+        }
+
+        let Some(cond) = self.conditioner.as_mut() else {
+            self.index += u64::from(block.len);
+            return;
+        };
+        let (sta, hyst) = self
+            .detector
+            .as_mut()
+            .expect("detector exists with conditioner");
+        for &raw in block.samples() {
+            let i = self.index;
+            self.index += 1;
+            let y = cond.process(f64::from(raw));
+            let ratio = sta.update(y);
+            if let (Some(r), Some((_, peak))) = (ratio, self.open.as_mut()) {
+                *peak = peak.max(r);
+            }
+            match hyst.update(i, ratio) {
+                None => {}
+                Some(Transition::On(on)) => {
+                    let at_ms = index_to_ms(self.segment_base, self.fs, on);
+                    self.open = Some((at_ms, ratio.unwrap_or(0.0)));
+                    sink(Event::TriggerOn {
+                        channel: code.into(),
+                        at_ms,
+                    });
+                }
+                Some(Transition::Off(t)) => {
+                    let (on_ms, peak) = self.open.take().unwrap_or((0.0, 0.0));
+                    let off_ms = index_to_ms(self.segment_base, self.fs, t.off);
+                    sink(Event::TriggerOff {
+                        channel: code.into(),
+                        on_ms,
+                        off_ms,
+                        peak_ratio: peak,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn reader_loop(
+    mut sock: TcpStream,
+    mut tx: Producer<Block, RING_BLOCKS>,
+    stats: &Stats,
+    dsp: &thread::Thread,
+) -> io::Result<()> {
+    let mut framer = LineFramer::new(MAX_LINE);
+    let mut block = Block::empty();
+    loop {
+        let spare = framer.spare();
+        debug_assert!(!spare.is_empty(), "framer is drained after every read");
+        let n = match sock.read(spare) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        framer.commit(n);
+        stats.bytes.fetch_add(n as u64, Ordering::Relaxed);
+        let mut pushed = false;
+        while let Some(frame) = framer.next_frame() {
+            let line = match frame {
+                Frame::Line(l) => l,
+                Frame::Overlong => {
+                    stats.overlong_lines.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            };
+            match parse_line(line, &mut block.data) {
+                Ok(p) => {
+                    let code = p.header.channel.as_bytes();
+                    let k = code.len().min(block.code.len());
+                    block.code[..k].copy_from_slice(&code[..k]);
+                    block.code_len = k as u8;
+                    block.t0_ms = p.header.timestamp_ms;
+                    block.fs = p.header.sample_rate;
+                    block.len = p.len as u16;
+                    stats.lines_ok.fetch_add(1, Ordering::Relaxed);
+                    if tx.push(block).is_err() {
+                        stats.ring_overflows.fetch_add(1, Ordering::Relaxed);
+                    }
+                    pushed = true;
+                }
+                Err(ParseError::ChecksumMismatch { .. }) => {
+                    stats.checksum_errors.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(_) => {
+                    stats.parse_errors.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        if pushed {
+            dsp.unpark();
+        }
+    }
+}
+
+fn dsp_loop(
+    cfg: &Config,
+    mut rx: Consumer<Block, RING_BLOCKS>,
+    stats: &Stats,
+    done: &AtomicBool,
+    sink: &mut dyn FnMut(Event),
+) -> io::Result<BTreeMap<String, ContinuityTracker>> {
+    let mut channels: BTreeMap<String, ChannelState> = BTreeMap::new();
+    loop {
+        match rx.pop() {
+            Some(block) => {
+                let code = block.channel();
+                if !channels.contains_key(code) {
+                    channels.insert(code.to_owned(), ChannelState::new(cfg, code, block.fs)?);
+                }
+                let state = channels.get_mut(code).expect("inserted above");
+                if state.fs != block.fs {
+                    *state = ChannelState::new(cfg, code, block.fs)?;
+                }
+                state.process(&block, sink);
+                stats.blocks_processed.fetch_add(1, Ordering::Relaxed);
+            }
+            None => {
+                if done.load(Ordering::Acquire) && rx.is_empty() {
+                    break;
+                }
+                thread::park_timeout(Duration::from_millis(20));
+            }
+        }
+    }
+    for (code, st) in channels.iter_mut() {
+        st.break_segment(code, sink);
+    }
+    Ok(channels
+        .into_iter()
+        .map(|(k, v)| (k, v.continuity))
+        .collect())
+}
+
+/// Connects once, processes the stream until Observer closes it, and
+/// returns the run summary. Every event is passed to `sink` on the DSP
+/// thread in stream order.
+pub fn run_session<F>(cfg: &Config, mut sink: F) -> io::Result<Report>
+where
+    F: FnMut(Event) + Send,
+{
+    let mut sock = TcpStream::connect(&cfg.addr)?;
+    sock.set_nodelay(true)?;
+    if cfg.realtime {
+        sock.write_all(CMD_REALTIME_ON)?;
+    }
+    let (tx, rx) = ring::channel::<Block, RING_BLOCKS>();
+    let stats = Arc::new(Stats::default());
+    let done = Arc::new(AtomicBool::new(false));
+
+    let continuity = thread::scope(|s| -> io::Result<_> {
+        let dsp = s.spawn(|| dsp_loop(cfg, rx, &stats, &done, &mut sink));
+        let reader_result = reader_loop(sock, tx, &stats, dsp.thread());
+        done.store(true, Ordering::Release);
+        dsp.thread().unpark();
+        let continuity = dsp.join().expect("DSP thread panicked")?;
+        reader_result?;
+        Ok(continuity)
+    })?;
+
+    let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
+    Ok(Report {
+        lines_ok: get(&stats.lines_ok),
+        checksum_errors: get(&stats.checksum_errors),
+        parse_errors: get(&stats.parse_errors),
+        overlong_lines: get(&stats.overlong_lines),
+        ring_overflows: get(&stats.ring_overflows),
+        blocks_processed: get(&stats.blocks_processed),
+        continuity,
+    })
+}

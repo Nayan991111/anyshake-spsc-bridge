@@ -1,107 +1,168 @@
-//! anyshake-spsc-bridge: Lock-Free SPSC Ring Buffer & O(1) Recursive STA/LTA Engine
-//! Target Hardware: SensePlex AnyShake Explorer (32-bit Sigma-Delta ADC @ 250 SPS)
-//! Host Architecture: Apple Silicon M4 / ARM64 Edge Telemetry Node (Pier A-01, IIT Patna)
+//! `anyshake-spsc-bridge`: attach to AnyShake Observer's TCP Forwarder and
+//! report triggers, gaps and link statistics as one line per event.
+//!
+//! Runs until killed; reconnects with capped exponential backoff whenever
+//! Observer restarts or the link drops.
 
-use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use anyshake_spsc_bridge::pipeline::{run_session, Config, Event};
+use std::process::ExitCode;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// 64-byte cache-line alignment for ARM64 / Apple Silicon M4 to prevent L1D false sharing
-#[repr(align(64))]
-pub struct CachePadded<T>(pub T);
+const USAGE: &str = "\
+Usage: anyshake-spsc-bridge [options]
 
-/// Normalized 32-bit triaxial frame from AnyShake Explorer (EHZ, EHN, EHE + ENZ, ENN, ENE)
-#[repr(C, align(32))]
-#[derive(Copy, Clone, Debug, Default)]
-pub struct AnyShakeFrame {
-    pub timestamp_ns: u64,
-    pub ehz_vel: i32,
-    pub ehn_vel: i32,
-    pub ehe_vel: i32,
-    pub enz_acc: i32,
-    pub enn_acc: i32,
-    pub ene_acc: i32,
-}
+  --addr HOST:PORT     Observer Forwarder address   [127.0.0.1:30000]
+  --channels LIST      comma-separated trigger channels [EHZ]
+  --sta SECONDS        STA window                   [1.0]
+  --lta SECONDS        LTA window                   [10.0]
+  --on RATIO           trigger-on threshold         [3.5]
+  --off RATIO          trigger-off threshold        [1.5]
+  --highpass HZ        causal Butterworth corner    [0.5]
+  --mains HZ|off       mains notch fundamental      [50]
+  --no-realtime        use Observer's 1 s events instead of per-packet
+  --once               exit after the first session instead of reconnecting
+  -h, --help           show this help
+";
 
-/// Single-Producer Single-Consumer (SPSC) Lock-Free Ring Buffer (Power-of-Two Capacity)
-pub struct SpscRingBuffer<const N: usize> {
-    head: CachePadded<AtomicUsize>,
-    tail: CachePadded<AtomicUsize>,
-    buffer: [UnsafeCell<AnyShakeFrame>; N],
-}
-
-unsafe impl<const N: usize> Sync for SpscRingBuffer<N> {}
-
-impl<const N: usize> SpscRingBuffer<N> {
-    #[inline(always)]
-    pub fn try_push(&self, frame: AnyShakeFrame) -> bool {
-        let head = self.head.0.load(Ordering::Relaxed);
-        let next_head = (head + 1) & (N - 1);
-        if next_head == self.tail.0.load(Ordering::Acquire) {
-            return false; // Ring buffer full; backpressure engaged
-        }
-        unsafe { *self.buffer[head].get() = frame };
-        self.head.0.store(next_head, Ordering::Release);
-        true
-    }
-
-    #[inline(always)]
-    pub fn try_pop(&self) -> Option<AnyShakeFrame> {
-        let tail = self.tail.0.load(Ordering::Relaxed);
-        if tail == self.head.0.load(Ordering::Acquire) {
-            return None; // Ring buffer empty
-        }
-        let frame = unsafe { *self.buffer[tail].get() };
-        self.tail.0.store((tail + 1) & (N - 1), Ordering::Release);
-        Some(frame)
-    }
-}
-
-/// O(1) Recursive Short-Term Average / Long-Term Average (STA/LTA) P-Wave Trigger
-pub struct RecursiveStaLta<const STA_LEN: usize, const LTA_LEN: usize> {
-    sta_window: [f64; STA_LEN],
-    lta_window: [f64; LTA_LEN],
-    sta_idx: usize,
-    lta_idx: usize,
-    sta_sum: f64,
-    lta_sum: f64,
-}
-
-impl<const STA_LEN: usize, const LTA_LEN: usize> RecursiveStaLta<STA_LEN, LTA_LEN> {
-    pub const fn new() -> Self {
-        Self {
-            sta_window: [0.0; STA_LEN],
-            lta_window: [0.0; LTA_LEN],
-            sta_idx: 0,
-            lta_idx: 0,
-            sta_sum: 0.0,
-            lta_sum: 1e-9, // Prevent division by zero during cold start
+fn parse_args() -> Result<(Config, bool), String> {
+    let mut cfg = Config::default();
+    let mut once = false;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
+        let num = |name: &str, v: String| {
+            v.parse::<f64>()
+                .map_err(|_| format!("{name}: '{v}' is not a number"))
+        };
+        match arg.as_str() {
+            "--addr" => cfg.addr = value("--addr")?,
+            "--channels" => {
+                cfg.trigger_channels = value("--channels")?
+                    .split(',')
+                    .map(|s| s.trim().to_owned())
+                    .collect()
+            }
+            "--sta" => cfg.sta_s = num("--sta", value("--sta")?)?,
+            "--lta" => cfg.lta_s = num("--lta", value("--lta")?)?,
+            "--on" => cfg.on = num("--on", value("--on")?)?,
+            "--off" => cfg.off = num("--off", value("--off")?)?,
+            "--highpass" => cfg.highpass_hz = num("--highpass", value("--highpass")?)?,
+            "--mains" => {
+                let v = value("--mains")?;
+                cfg.mains_hz = if v == "off" {
+                    None
+                } else {
+                    Some(num("--mains", v)?)
+                };
+            }
+            "--no-realtime" => cfg.realtime = false,
+            "--once" => once = true,
+            "-h" | "--help" => return Err(String::new()),
+            other => return Err(format!("unknown option '{other}'")),
         }
     }
+    Ok((cfg, once))
+}
 
-    /// Updates STA/LTA ratio in strictly O(1) time per 250 SPS triaxial sample
-    #[inline(always)]
-    pub fn update(&mut self, ehz: i32, ehn: i32, ehe: i32) -> f64 {
-        let energy = (ehz as f64).powi(2) + (ehn as f64).powi(2) + (ehe as f64).powi(2);
+fn utc(ms: f64) -> String {
+    let total_ms = ms.round() as i64;
+    let (secs, milli) = (total_ms.div_euclid(1000), total_ms.rem_euclid(1000));
+    let (days, sod) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Civil-from-days (Howard Hinnant), proleptic Gregorian.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{milli:03}Z",
+        sod / 3600,
+        sod % 3600 / 60,
+        sod % 60
+    )
+}
 
-        self.sta_sum += energy - self.sta_window[self.sta_idx];
-        self.sta_window[self.sta_idx] = energy;
-        self.sta_idx = (self.sta_idx + 1) % STA_LEN;
-
-        self.lta_sum += energy - self.lta_window[self.lta_idx];
-        self.lta_window[self.lta_idx] = energy;
-        self.lta_idx = (self.lta_idx + 1) % LTA_LEN;
-
-        let sta_mean = self.sta_sum / (STA_LEN as f64);
-        let lta_mean = self.lta_sum / (LTA_LEN as f64);
-        sta_mean / lta_mean
+fn log(event: &Event) {
+    match event {
+        Event::TriggerOn { channel, at_ms } => println!("trigger_on  chan={channel} onset={}", utc(*at_ms)),
+        Event::TriggerOff { channel, on_ms, off_ms, peak_ratio } => println!(
+            "trigger_off chan={channel} onset={} end={} duration_s={:.2} peak_ratio={peak_ratio:.2}",
+            utc(*on_ms),
+            utc(*off_ms),
+            (off_ms - on_ms) / 1000.0
+        ),
+        Event::Gap { channel, at_ms, samples } => {
+            println!("gap         chan={channel} resumed={} missing_samples={samples}", utc(*at_ms as f64))
+        }
+        Event::Overlap { channel, at_ms, samples } => {
+            println!("overlap     chan={channel} at={} repeated_samples={samples}", utc(*at_ms as f64))
+        }
     }
 }
 
-fn main() {
-    let mut trigger = RecursiveStaLta::<250, 2500>::new(); // 1s STA / 10s LTA @ 250 SPS
-    let ratio = trigger.update(1420, -310, 890);
-    println!(
-        "[anyshake-spsc-bridge] Pier A-01 (21.8803N, 87.5897E) | O(1) STA/LTA Ratio: {:.4}",
-        ratio
-    );
+fn now_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0)
+}
+
+fn main() -> ExitCode {
+    let (cfg, once) = match parse_args() {
+        Ok(v) => v,
+        Err(msg) => {
+            if msg.is_empty() {
+                print!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            eprintln!("error: {msg}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        println!("connect     addr={} at={}", cfg.addr, utc(now_ms()));
+        match run_session(&cfg, |e| log(&e)) {
+            Ok(r) => {
+                backoff = Duration::from_secs(1);
+                println!(
+                    "session_end lines_ok={} checksum_errors={} parse_errors={} overlong={} ring_overflows={} blocks={}",
+                    r.lines_ok, r.checksum_errors, r.parse_errors, r.overlong_lines, r.ring_overflows, r.blocks_processed
+                );
+                for (chan, c) in &r.continuity {
+                    println!(
+                        "continuity  chan={chan} packets={} samples={} gaps={} missing_samples={} overlaps={} completeness={:.6}",
+                        c.packets, c.samples, c.gaps, c.missing_samples, c.overlaps, c.completeness()
+                    );
+                }
+            }
+            Err(e) => eprintln!(
+                "session_err addr={} error=\"{e}\" retry_in_s={}",
+                cfg.addr,
+                backoff.as_secs()
+            ),
+        }
+        if once {
+            return ExitCode::SUCCESS;
+        }
+        std::thread::sleep(backoff);
+        backoff = (backoff * 2).min(Duration::from_secs(60));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::utc;
+
+    #[test]
+    fn utc_formatting() {
+        assert_eq!(utc(0.0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(utc(951_782_400_000.0), "2000-02-29T00:00:00.000Z");
+        assert_eq!(utc(1_795_763_567_516.0), "2026-11-27T07:12:47.516Z");
+        assert_eq!(utc(-1.0), "1969-12-31T23:59:59.999Z");
+    }
 }

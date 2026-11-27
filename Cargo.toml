@@ -1,11 +1,17 @@
 [package]
 name = "anyshake-spsc-bridge"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-authors = ["Nayan Pandit <nayan_ua2603cdh83@iitp.ac.in>"]
-description = "Ultra-low-latency Rust/ARM64 SPSC lock-free ring buffer and O(1) STA/LTA seismic trigger for SensePlex AnyShake Explorer"
+rust-version = "1.75"
+authors = ["Nayan Pandit"]
+description = "Non-intrusive companion for AnyShake Observer: lock-free SPSC ingestion of the TCP Forwarder stream, continuity audit, causal IIR conditioning and STA/LTA triggering"
 license = "MIT"
 repository = "https://github.com/Nayan991111/anyshake-spsc-bridge"
+readme = "README.md"
+keywords = ["seismology", "anyshake", "sta-lta", "lock-free", "dsp"]
+categories = ["science", "concurrency"]
+
+[dependencies]
 
 [profile.release]
 opt-level = 3
