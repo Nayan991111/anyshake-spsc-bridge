@@ -101,4 +101,73 @@ for name, sos in [
     _, h = signal.sosfreqz(sos, worN=freqs, fs=FSF)
     emit(f"{name}_mag", np.abs(h))
 
+
+# PPSD (ObsPy) on two E-C111G channels. Must match tests/ppsd_reference.rs.
+import warnings
+from matplotlib import mlab
+from obspy import Stream, Trace, UTCDateTime
+from obspy.signal import PPSD
+from obspy.signal.spectral_estimation import fft_taper
+
+
+def fnv1a64(ints):
+    h = 0xCBF29CE484222325
+    for v in ints:
+        for b in (v & 0xFFFFFFFF).to_bytes(4, "little"):
+            h ^= b
+            h = (h * 0x100000001B3) & MASK
+    return h
+
+
+VEL_PAZ = {
+    "zeros": [0j, 0j],
+    "poles": [-2.2211060060879837 + 2.221776881419294j,
+              -2.2211060060879837 - 2.221776881419294j,
+              -169.64600329384882 + 0j],
+    "gain": 171.99852139050935,
+    "sensitivity": 85899345880.0,
+}
+# An accelerometer seen as a velocity sensor: H_vel = S * (j w).
+ACC_PAZ = {"zeros": [0j], "poles": [], "gain": 1.0, "sensitivity": 1670.7030433430377}
+
+PPSD_FS = 100.0
+PPSD_LEN = 600.0
+PPSD_N = 90_000
+for name, seed, noise, arrivals, paz in [
+    ("ehz", 77, 1000.0, [(200.0, 50000.0, 3.0, 20.0), (500.0, 20000.0, 0.8, 60.0)], VEL_PAZ),
+    ("enz", 78, 2.0, [(200.0, 200.0, 3.0, 20.0)], ACC_PAZ),
+]:
+    data = synth(seed, PPSD_FS, noise, arrivals, PPSD_N)
+    tr = Trace(np.asarray(data, dtype=np.int32))
+    tr.stats.network, tr.stats.station, tr.stats.location = "AS", "SHAKE", "00"
+    tr.stats.channel = name.upper()
+    tr.stats.sampling_rate = PPSD_FS
+    tr.stats.starttime = UTCDateTime(2026, 11, 28)
+    ppsd = PPSD(tr.stats, metadata=paz, ppsd_length=PPSD_LEN, overlap=0.5)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ppsd.add(Stream([tr]))
+    ppsd.calculate_histogram()
+    starts = [int(round((t - tr.stats.starttime.ns) / 1e9 * PPSD_FS)) for t in ppsd._times_processed]
+    emit(f"ppsd_{name}_meta", [fnv1a64(data), ppsd.nfft, ppsd.nlap, len(starts)], "{:d}")
+    emit(f"ppsd_{name}_starts", starts, "{:d}")
+    emit(f"ppsd_{name}_period_centers", ppsd.period_bin_centers)
+    for i, b in enumerate(ppsd._binned_psds):
+        emit(f"ppsd_{name}_binned_{i}", [float(v) for v in b])
+    hist = ppsd.current_histogram
+    nz = [(int(i), int(j), int(hist[i, j])) for i, j in zip(*np.nonzero(hist))]
+    emit(f"ppsd_{name}_hist_nonzero", [v for row in nz for v in row], "{:d}")
+    # Independent full-resolution check through matplotlib directly.
+    x = np.asarray(data[starts[0]:starts[0] + int(PPSD_LEN * PPSD_FS)], dtype=np.float64)
+    spec, freq = mlab.psd(x, ppsd.nfft, PPSD_FS, detrend=mlab.detrend_linear, window=fft_taper,
+                          noverlap=ppsd.nlap, sides="onesided", scale_by_freq=True)
+    emit(f"ppsd_{name}_mlab_psd_counts_every8", spec[::8])
+
+# Peterson (1993) noise models as tabulated by ObsPy; every 10th point.
+from obspy.signal.spectral_estimation import get_nhnm, get_nlnm
+for name, fn in [("nlnm", get_nlnm), ("nhnm", get_nhnm)]:
+    per, db = fn()
+    emit(f"{name}_period", per[::10])
+    emit(f"{name}_db", db[::10])
+
 sys.stdout.flush()

@@ -12,6 +12,10 @@
 //! * [`filter`]: Butterworth and notch filters as second-order sections.
 //! * [`trigger`]: classic and recursive STA/LTA, on/off hysteresis.
 //! * [`pipeline`]: the two-thread station pipeline.
+//! * [`spectral`]: FFT and Welch PSD equivalent to `matplotlib.mlab.psd`.
+//! * [`response`]: instrument responses, including the E-C111G.
+//! * [`ppsd`]: McNamara & Buland PPSD equivalent to ObsPy's `PPSD`.
+//! * [`noise_models`]: Peterson (1993) NLNM / NHNM.
 //! * [`synth`]: deterministic synthetic seismograms and a mock Observer.
 
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -20,7 +24,11 @@
 pub mod continuity;
 pub mod filter;
 pub mod forwarder;
+pub mod noise_models;
 pub mod pipeline;
+pub mod ppsd;
+pub mod response;
 pub mod ring;
+pub mod spectral;
 pub mod synth;
 pub mod trigger;
