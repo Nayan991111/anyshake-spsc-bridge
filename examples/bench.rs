@@ -19,6 +19,8 @@
 use anyshake_spsc_bridge::filter::{butterworth, mains_notches, Band, Sos};
 use anyshake_spsc_bridge::forwarder::{encode_line, parse_line, Header};
 use anyshake_spsc_bridge::pipeline::{run_session, Config};
+use anyshake_spsc_bridge::ppsd::{Ppsd, PpsdConfig};
+use anyshake_spsc_bridge::response::Response;
 use anyshake_spsc_bridge::ring;
 use anyshake_spsc_bridge::synth::{CommandHandling, MockStation, Synth};
 use anyshake_spsc_bridge::trigger::{ClassicStaLta, Hysteresis};
@@ -201,6 +203,21 @@ fn pingpong_ns<T: Copy + Send + 'static>(value: T) -> Summary {
     })
 }
 
+/// One PPSD window: 1 h at 250 SPS (24 segments of 131 072-point FFTs),
+/// response correction, smoothing and histogram update. Milliseconds.
+fn ppsd_window_ms() -> Summary {
+    let mut p = Ppsd::new(250.0, &Response::e_c111g_velocity(), &PpsdConfig::default()).unwrap();
+    let mut s = Synth::new(9, 250.0, 1000.0, vec![]);
+    let mut raw = vec![0i32; p.window_len()];
+    s.fill(&mut raw);
+    let x: Vec<f64> = raw.iter().map(|&v| f64::from(v)).collect();
+    measure(|| {
+        let t = Instant::now();
+        black_box(p.process_window(black_box(&x)));
+        t.elapsed().as_secs_f64() * 1e3
+    })
+}
+
 /// Streams `seconds` of 6-channel 250 SPS realtime data over loopback at
 /// `speed` x real time (0 = unpaced). Returns (achieved x real time,
 /// ring overflows, lines received).
@@ -237,7 +254,7 @@ fn loopback(seconds: usize, speed: f64) -> (f64, u64, u64) {
 
 fn main() {
     environment();
-    let metrics: [(&str, &str, &str, Summary); 5] = [
+    let metrics: [(&str, &str, &str, Summary); 6] = [
         (
             "parse_25",
             "parse_line, 25-sample line (100 ms packet)",
@@ -261,6 +278,12 @@ fn main() {
             "SPSC one-way handoff, 8 B payload",
             "ns",
             pingpong_ns(0u64),
+        ),
+        (
+            "ppsd_1h_250sps",
+            "PPSD window, 1 h at 250 SPS (24 x 131072 FFT)",
+            "ms",
+            ppsd_window_ms(),
         ),
         (
             "spsc_4kib",

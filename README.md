@@ -61,7 +61,8 @@ flowchart LR
 | Two-thread station pipeline with reconnect and capped backoff; GNSS timestamps preserved, never re-stamped | ✅ Implemented | 1 | `src/pipeline.rs`, `src/main.rs` |
 | Realtime-mode verdict from packet sizes: confirmed on the first sub-second packet, reported unconfirmed (never "failed") after 3 one-second packets, because a 1000 ms device packet interval is indistinguishable from the normal bus | ✅ Implemented | 1 | `src/pipeline.rs` |
 | Mock Observer: 1 s normal-bus events by default, device-sized packets only after the exact single-read `AT+REALTIME=1\r\n` that Observer `1b42816` accepts ([anyshake/observer#45](https://github.com/anyshake/observer/issues/45)); deterministic synthetic seismograms | ✅ Implemented | 1 | `src/synth.rs`, `examples/mock_observer.rs` |
-| Streaming McNamara & Buland PPSD vs Peterson NLNM/NHNM | 🔲 Specified | 1 | not yet |
+| McNamara & Buland PPSD engine, equivalent to ObsPy `PPSD` (Welch, response correction, octave smoothing, 1 dB histogram); streaming windows that skip gaps rather than zero-fill | ✅ Implemented (library; daemon wiring pending) | 1 | `src/spectral.rs`, `src/ppsd.rs` |
+| E-C111G instrument response from Observer's own StationXML template; Peterson (1993) NLNM / NHNM | ✅ Implemented | 1 | `src/response.rs`, `src/noise_models.rs` |
 | Nakamura HVSR with SESAME reliability criteria | 🔲 Specified | 1 | not yet |
 | Polarization covariance gate (rectilinearity, Z-R coherence) | 🔲 Specified | 2 | not yet |
 | `mmap` circular WAL + deterministic Kafka replay | 🔲 Specified | 2 | not yet |
@@ -96,7 +97,10 @@ On the station host, point it at Observer's Forwarder (enabled by default on `lo
 | End-to-end over real TCP | Mock Observer, 6 ch × 250 SPS, 120 s, event at 60 s; then with one missing packet and one corrupted line | One trigger at 60.0-60.25 s; gaps counted to the exact sample; 1 checksum error; 0 ring overflows |
 | Realtime switch is verified, not assumed | Mock that obeys the command, mock that ignores it, and no request; plus a 1 s event arriving before the switch | Confirmed (25 samples/packet), Unconfirmed, no verdict; the pre-switch 1 s event never yields a false verdict |
 | Mock matches Observer's command handling | The four byte patterns from anyshake/observer#45 sent over real TCP | Switches only on a single CRLF write, exactly as Observer does |
-| Tests are not vacuous | Mutations: wrong Butterworth Q, warm-up gate removed, compensation removed, realtime grace period shortened to 1 packet | Each mutation fails the suite |
+| PPSD matches ObsPy | ObsPy `PPSD` on two 900 s E-C111G channels (EHZ velocity, ENZ acceleration), 100 SPS, 600 s windows; traces generated bit-identically in Rust and Python | Smoothed PSD **bit-identical** (388 of 388 float32 values, 0 ulp); histogram identical; Welch PSD within 1.2×10⁻¹⁴ of `matplotlib.mlab.psd` |
+| E-C111G metadata is self-consistent | Observer's StationXML template: A0, poles, gains; ObsPy evalresp vs bare poles and zeros | \|H(4.5 Hz)\| = 1 within 1.4×10⁻⁸; poles give 0.500 Hz, h = 0.707 and 27.0 Hz; evalresp equals poles and zeros within 7.7×10⁻¹⁶ |
+| Noise models match ObsPy | Peterson NLNM / NHNM tables vs ObsPy `get_nlnm` / `get_nhnm`, 101 points each | Within 4.1×10⁻⁴ dB (ObsPy stores rounded periods and values) |
+| Tests are not vacuous | Mutations: wrong Butterworth Q, warm-up gate removed, compensation removed, realtime grace shortened to 1 packet; one-sided doubling removed, 10% taper, inverted velocity-to-acceleration, no detrend, power instead of dB averaging | Each mutation fails the suite |
 
 Reference data are regenerated with `python3 tools/gen_reference.py > tests/data/reference.txt` (NumPy, SciPy, ObsPy); CI needs no Python.
 
@@ -106,9 +110,9 @@ Reference data are regenerated with `python3 tools/gen_reference.py > tests/data
 
 ### 1. Probabilistic Power Spectral Density (PPSD)
 This follows McNamara & Buland (2004):
-* **Segmentation:** 1-hour segments with 50% overlap. Each segment is split into 13 sub-windows of about 15 minutes with 75% overlap.
-* **Per sub-window:** linear detrend, 10% cosine taper, FFT, instrument-response deconvolution, and conversion to acceleration power in dB rel. 1 (m/s²)²/Hz.
-* **Smoothing and binning:** full-octave averaging at ⅛-octave steps, with 1 dB histogram bins.
+* **Segmentation:** 1-hour windows with 50% overlap. Each window is split into segments of `nfft = prev_pow_2(N / 4)` samples with 75% overlap, as ObsPy does. At 250 SPS that is 24 segments of 131 072 samples (8.7 min); McNamara & Buland's 13 segments of 15 min are not reproduced exactly because of the power-of-two truncation.
+* **Per segment:** linear detrend, 10% cosine taper, FFT; segments averaged; then division by the instrument's power response re-expressed for acceleration input, giving dB re 1 (m/s²)²/Hz.
+* **Smoothing and binning:** arithmetic mean of the **dB values** over full-octave period bins at ⅛-octave steps (ObsPy's convention), stored as float32, then 1 dB histogram bins from -200 to -50 dB.
 * **Reference:** results are benchmarked against Peterson's (1993) NLNM/NHNM, with day/night and calm/windy baselines compared.
 * **No high-pass filter is applied before the PPSD.** A 0.5 Hz high-pass would bias power at the lower band edge, which is exactly the band being certified. Thermal drift below 0.05 Hz falls outside the reported band and is handled by detrending and tapering.
 
