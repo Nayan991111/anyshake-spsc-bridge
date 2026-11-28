@@ -1,0 +1,42 @@
+# examples/bench.rs and daemon peak memory on the maintainer's machine.
+# Command:
+#   cargo run --release --example bench
+#   ./target/release/examples/mock_observer --port 30010 --seconds 120 --speed 20 &
+#   /usr/bin/time -l ./target/release/anyshake-spsc-bridge --addr 127.0.0.1:30010 --once
+# Conditions: on mains power, other applications closed, Low Power Mode off.
+
+cpu      : Apple M4
+threads  : 10 available
+os/arch  : macos/aarch64
+macOS    : 27.2.1
+rustc    : rustc 1.92.0 (ded5c06cf 2025-12-08)
+commit   : 49c59b4
+profile  : release
+trials   : 1 warm-up + 15, median (p10, p90)
+
+parse_line, 25-sample line (100 ms packet)          133.6 ns/line   (p10 129.9, p90 140.4)
+csv,parse_25,ns/line,133.567,129.859,140.406,15
+parse_line, 250-sample line (1 s event)            1154.1 ns/line   (p10 1148.4, p90 1172.7)
+csv,parse_250,ns/line,1154.078,1148.364,1172.682,15
+HP4 + 2 notches + STA/LTA + hysteresis                7.5 ns/sample (p10 7.4, p90 7.5)
+csv,dsp,ns/sample,7.502,7.356,7.545,15
+SPSC one-way handoff, 8 B payload                    33.5 ns        (p10 32.2, p90 40.3)
+csv,spsc_8b,ns,33.498,32.153,40.290,15
+PPSD window, 1 h at 250 SPS (24 x 131072 FFT)        61.1 ms        (p10 60.7, p90 61.4)
+csv,ppsd_1h_250sps,ms,61.114,60.676,61.449,15
+SPSC one-way handoff, 4 KiB block payload           175.0 ns        (p10 174.3, p90 175.7)
+csv,spsc_4kib,ns,175.020,174.302,175.706,15
+
+loopback, 6 ch x 250 SPS realtime, triggers on EHZ/EHN/EHE:
+  paced 100x   achieved       77x real time  lines   7200  ring overflows 0
+loop,paced_100x,77.1,0,7200
+  paced 1000x  achieved      739x real time  lines  18000  ring overflows 0
+loop,paced_1000x,738.9,0,18000
+  unpaced      achieved    16124x real time  lines  36000  ring overflows 0
+loop,unpaced,16124.2,0,36000
+
+# daemon, 6 ch x 250 SPS realtime, 120 s of data at 20x; /usr/bin/time -l:
+mock_observer done, 7200 lines sent, mode realtime (100 ms packets)
+continuity  chan=EHZ packets=1200 samples=30000 gaps=0 missing_samples=0 overlaps=0 completeness=1.000000
+             3112960  maximum resident set size
+             2359680  peak memory footprint

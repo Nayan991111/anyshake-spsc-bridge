@@ -6,11 +6,11 @@
 ![Rust](https://img.shields.io/badge/RUST-1.75%2B-orange?style=for-the-badge&logo=rust)
 ![Passband](https://img.shields.io/badge/PASSBAND-0.5--27_Hz_%7C_6--CH-008080?style=for-the-badge)
 ![STA/LTA](https://img.shields.io/badge/STA%2FLTA-O%281%29_PER_SAMPLE_%7C_NO_HEAP-brightgreen?style=for-the-badge)
-![Status](https://img.shields.io/badge/STATUS-v0.2_INGESTION_%2B_TRIGGER_TESTED_%7C_AWAITING_HARDWARE-orange?style=for-the-badge)
+![Status](https://img.shields.io/badge/STATUS-v0.3_INGESTION%2C_TRIGGER_%2B_PPSD_VERIFIED_%7C_AWAITING_HARDWARE-orange?style=for-the-badge)
 ![License](https://img.shields.io/badge/LICENSE-MIT-blue?style=for-the-badge)
 [![CI](https://github.com/Nayan991111/anyshake-spsc-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/Nayan991111/anyshake-spsc-bridge/actions/workflows/ci.yml)
 
-> **Deployment Status:** `v0.2: Forwarder ingestion, continuity audit and trigger path built and verified against upstream, SciPy and ObsPy`. *AnyShake Explorer (E-C111G) evaluation unit shipped; Phase 1 station commissioning and the 10-day baseline evaluation agreed with the AnyShake Team follow on arrival.*
+> **Deployment Status:** `v0.3: Forwarder ingestion, continuity audit, trigger path and PPSD engine, each verified against AnyShake Observer, SciPy or ObsPy`. *AnyShake Explorer (E-C111G) evaluation unit shipped; Phase 1 station commissioning and the 10-day baseline evaluation agreed with the AnyShake Team follow on arrival.*
 
 `anyshake-spsc-bridge` is an optional, **downstream companion daemon** written in **Rust** for the [**AnyShake Project**](https://anyshake.org/) by SensePlex Limited. It attaches to **AnyShake Observer's TCP Forwarder Service** on `127.0.0.1` and **does not modify, replace or duplicate** any Observer service (SeedLink, Archiver, MiniSEED, QuakeSense, TCP Forwarder, Nexus). Observer remains the core station server; this crate adds four capabilities on top of it:
 
@@ -177,20 +177,21 @@ The sums are Neumaier-compensated, so adding and removing tens of millions of te
 |---|---|---|---|
 | **4.1** Sample timestamp accuracy | Explorer GNSS / acquisition | ±1 ms vs UTC | Hardware specification; verified in the Phase 1 report |
 | **4.2** Device protocol framing + transport | Explorer → Observer → network | ~100 ms framing + ~1 ms localhost / ~50 ms WAN | Upstream; **cannot be reduced by downstream software** |
-| **4.3a** Parse one 100 ms packet line (25 samples) | This crate | 0.28-0.31 µs | Measured, `examples/bench.rs` |
-| **4.3b** SPSC handoff, reader → DSP thread | This crate | 0.33-0.40 µs (8 B) · ~1 µs (4 KiB packet block) one-way | Measured, cross-core ping-pong |
-| **4.3c** HP + 2 notches + STA/LTA + hysteresis | This crate | 11-17 ns per sample, ≈ 0.4 µs per 25-sample packet | Measured |
-| **4.3** Downstream path for one packet | This crate | **≈ 2 µs**, i.e. ~0.002% of the ~100 ms packet period | Sum of the above |
+| **4.3a** Parse one 100 ms packet line (25 samples) | This crate | 134 ns (p10 130, p90 140) | Measured, `examples/bench.rs` |
+| **4.3b** SPSC handoff, reader → DSP thread, one-way | This crate | 175 ns for the 4 KiB packet block actually moved (33.5 ns for an 8 B value) | Measured, cross-thread ping-pong, threads not pinned |
+| **4.3c** HP + 2 notches + STA/LTA + hysteresis | This crate | 7.5 ns per sample, ≈ 0.19 µs per 25-sample line | Measured |
+| **4.3** Downstream path for one 6-channel event, 3 channels triggered | This crate | **≈ 2.4 µs**, about 0.0024% of the 100 ms packet period | Sum of the above (6 parses, 6 handoffs, 3 × 25 DSP samples) |
 | **4.3d** WAL write + Kafka serialization | This crate | not yet | Phase 2, not built |
 
-All figures above are from a 2-vCPU x86-64 cloud VM; the station host figure is reported in Phase 1. The system-level benefit is **not** earlier wall-clock arrival, since 4.2 dominates by five orders of magnitude. The benefit is **deterministic tail latency** and headroom on a small edge host:
+Measured on an Apple M4 (MacBook Air, 10 cores, macOS 27.2.1, rustc 1.92.0, release build of `49c59b4`), median of 15 trials after a warm-up; raw output with p10/p90 in [`benchmarks/2026-11-28-apple-m4.txt`](benchmarks/2026-11-28-apple-m4.txt). The station host is measured separately in Phase 1. The system-level benefit is **not** earlier wall-clock arrival, since 4.2 is more than four orders of magnitude larger. The benefit is **deterministic tail latency** and headroom on a small edge host:
 
 | Metric | Result | Basis |
 |---|---|---|
-| Peak resident memory of the daemon | **3.77 MB** (VmHWM) | Measured while processing a 6-channel stream |
-| CPU at 6 ch × 250 SPS, 3 channels triggered | ≈ 0.003% of one core | From the per-line and per-sample costs above |
-| Ring overflows when paced at 1×-2000× real time | **0** | Mock Observer, 6 ch, 60-120 s per run |
-| Ring overflows under an unpaced flood (~2000-5000× real time) | Non-zero, counted | By design the reader drops and counts rather than stalling; Observer disconnects clients that stall |
+| Peak memory of the daemon (ingestion and trigger) | **3.11 MB** maximum resident set, 2.36 MB peak footprint | `/usr/bin/time -l` while processing a 6-channel 250 SPS realtime stream |
+| CPU at 6 ch × 250 SPS, 3 channels triggered | ≈ 0.0024% of one core (≈ 24 µs per second) | Derived from the measured per-line, per-handoff and per-sample costs |
+| PPSD, one 1 h window at 250 SPS | 61 ms (once per 30 min per channel) | Measured; the engine also holds 3.6 MB of samples per PPSD channel |
+| Ring overflows when paced (achieved 77× and 739× real time) | **0** | Mock Observer, 6 ch × 250 SPS, 120 s and 300 s |
+| Ring overflows under an unpaced flood | **0** at 16 124× real time on the M4; non-zero on a 2-vCPU cloud VM | Overflows are counted, never stalled on: Observer disconnects clients that stall |
 | Urban false-trigger reduction | Target > 70% vs single-channel STA/LTA | Phase 2 (polarization gate); manually reviewed 10-day catalog |
 | Frames dropped across WAN outage | Target 0 | Phase 2 (WAL); sequence-gap audit after forced link-down replay |
 
