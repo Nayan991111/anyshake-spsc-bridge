@@ -183,7 +183,11 @@ fn ppsd_matches_obspy_bins_windows_and_histogram() {
             "{}: smoothed PSD {exact}/{total} values bit-identical to ObsPy, worst {worst_ulps} f32 ulp",
             c.name
         );
-        assert!(worst_ulps <= 1, "{}: {worst_ulps} ulp", c.name);
+        assert_eq!(
+            worst_ulps, 0,
+            "{}: smoothed PSD must be bit-identical to ObsPy",
+            c.name
+        );
 
         let nbins = p.db_edges().len() - 1;
         let mut got_nz = Vec::new();
