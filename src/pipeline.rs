@@ -154,6 +154,69 @@ pub enum Event {
         /// Repeated samples.
         samples: i64,
     },
+    /// Verdict on whether Observer honoured the realtime request.
+    Realtime(RealtimeStatus),
+}
+
+/// Whether Observer honoured `AT+REALTIME=1`, judged from packet sizes.
+///
+/// Observer's normal bus always emits exactly `sample_rate` samples per
+/// channel per event. The realtime bus emits one device packet per event,
+/// which is shorter than a second unless the Explorer's packet interval is
+/// set to 1000 ms. Packet sizes alone therefore prove the switch, but can
+/// never prove its absence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RealtimeStatus {
+    /// A packet shorter than one second arrived; only the realtime bus
+    /// produces those.
+    Confirmed {
+        /// Samples per channel in that packet.
+        samples_per_packet: u16,
+    },
+    /// Three consecutive one-second packets and none shorter: the request
+    /// was ignored, or the device packet interval is 1000 ms.
+    Unconfirmed,
+}
+
+/// Packets of one second seen before reporting [`RealtimeStatus::Unconfirmed`].
+/// Observer subscribes a client to the normal bus before reading its command,
+/// so the first event may legitimately be a one-second one.
+const REALTIME_GRACE_PACKETS: u32 = 3;
+
+#[derive(Debug, Default)]
+struct RealtimeCheck {
+    channel: Option<String>,
+    full_seconds: u32,
+    verdict: Option<RealtimeStatus>,
+}
+
+impl RealtimeCheck {
+    /// Updates from one block; returns a verdict when it first appears or
+    /// changes from unconfirmed to confirmed.
+    fn observe(&mut self, block: &Block) -> Option<RealtimeStatus> {
+        if matches!(self.verdict, Some(RealtimeStatus::Confirmed { .. })) {
+            return None;
+        }
+        let channel = self
+            .channel
+            .get_or_insert_with(|| block.channel().to_owned());
+        if channel != block.channel() {
+            return None;
+        }
+        if u32::from(block.len) < block.fs {
+            let v = RealtimeStatus::Confirmed {
+                samples_per_packet: block.len,
+            };
+            self.verdict = Some(v);
+            return Some(v);
+        }
+        self.full_seconds += 1;
+        if self.verdict.is_none() && self.full_seconds >= REALTIME_GRACE_PACKETS {
+            self.verdict = Some(RealtimeStatus::Unconfirmed);
+            return self.verdict;
+        }
+        None
+    }
 }
 
 /// Counters shared by both threads.
@@ -192,6 +255,9 @@ pub struct Report {
     pub blocks_processed: u64,
     /// Continuity audit per channel.
     pub continuity: BTreeMap<String, ContinuityTracker>,
+    /// Realtime verdict; `None` if realtime was not requested or too little
+    /// data arrived to decide.
+    pub realtime: Option<RealtimeStatus>,
 }
 
 /// UTC time of sample `index` within a contiguous segment that started at
@@ -397,11 +463,17 @@ fn dsp_loop(
     stats: &Stats,
     done: &AtomicBool,
     sink: &mut dyn FnMut(Event),
-) -> io::Result<BTreeMap<String, ContinuityTracker>> {
+) -> io::Result<(BTreeMap<String, ContinuityTracker>, Option<RealtimeStatus>)> {
     let mut channels: BTreeMap<String, ChannelState> = BTreeMap::new();
+    let mut realtime = RealtimeCheck::default();
     loop {
         match rx.pop() {
             Some(block) => {
+                if cfg.realtime {
+                    if let Some(v) = realtime.observe(&block) {
+                        sink(Event::Realtime(v));
+                    }
+                }
                 let code = block.channel();
                 if !channels.contains_key(code) {
                     channels.insert(code.to_owned(), ChannelState::new(cfg, code, block.fs)?);
@@ -424,10 +496,11 @@ fn dsp_loop(
     for (code, st) in channels.iter_mut() {
         st.break_segment(code, sink);
     }
-    Ok(channels
+    let continuity = channels
         .into_iter()
         .map(|(k, v)| (k, v.continuity))
-        .collect())
+        .collect();
+    Ok((continuity, realtime.verdict))
 }
 
 /// Connects once, processes the stream until Observer closes it, and
@@ -446,14 +519,14 @@ where
     let stats = Arc::new(Stats::default());
     let done = Arc::new(AtomicBool::new(false));
 
-    let continuity = thread::scope(|s| -> io::Result<_> {
+    let (continuity, realtime) = thread::scope(|s| -> io::Result<_> {
         let dsp = s.spawn(|| dsp_loop(cfg, rx, &stats, &done, &mut sink));
         let reader_result = reader_loop(sock, tx, &stats, dsp.thread());
         done.store(true, Ordering::Release);
         dsp.thread().unpark();
-        let continuity = dsp.join().expect("DSP thread panicked")?;
+        let out = dsp.join().expect("DSP thread panicked")?;
         reader_result?;
-        Ok(continuity)
+        Ok(out)
     })?;
 
     let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
@@ -465,5 +538,72 @@ where
         ring_overflows: get(&stats.ring_overflows),
         blocks_processed: get(&stats.blocks_processed),
         continuity,
+        realtime,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block(code: &str, fs: u32, len: u16) -> Block {
+        let mut b = Block::empty();
+        b.code[..code.len()].copy_from_slice(code.as_bytes());
+        b.code_len = code.len() as u8;
+        b.fs = fs;
+        b.len = len;
+        b
+    }
+
+    #[test]
+    fn one_second_event_before_the_switch_does_not_count_as_failure() {
+        // Observer subscribes to the normal bus first, so a 1 s event may
+        // precede the realtime packets.
+        let mut c = RealtimeCheck::default();
+        assert_eq!(c.observe(&block("EHZ", 250, 250)), None);
+        assert_eq!(
+            c.observe(&block("EHZ", 250, 25)),
+            Some(RealtimeStatus::Confirmed {
+                samples_per_packet: 25
+            })
+        );
+        assert_eq!(
+            c.observe(&block("EHZ", 250, 250)),
+            None,
+            "confirmed is final"
+        );
+    }
+
+    #[test]
+    fn unconfirmed_after_grace_then_upgrades_on_a_short_packet() {
+        let mut c = RealtimeCheck::default();
+        assert_eq!(c.observe(&block("EHZ", 250, 250)), None);
+        assert_eq!(c.observe(&block("EHZ", 250, 250)), None);
+        assert_eq!(
+            c.observe(&block("EHZ", 250, 250)),
+            Some(RealtimeStatus::Unconfirmed)
+        );
+        assert_eq!(c.observe(&block("EHZ", 250, 250)), None, "reported once");
+        assert_eq!(
+            c.observe(&block("EHZ", 250, 50)),
+            Some(RealtimeStatus::Confirmed {
+                samples_per_packet: 50
+            })
+        );
+    }
+
+    #[test]
+    fn only_the_first_channel_seen_is_counted() {
+        // Six lines per event must count as one packet, not six.
+        let mut c = RealtimeCheck::default();
+        for _ in 0..2 {
+            for code in ["EHZ", "EHE", "EHN", "ENZ", "ENE", "ENN"] {
+                assert_eq!(c.observe(&block(code, 250, 250)), None);
+            }
+        }
+        assert_eq!(
+            c.observe(&block("EHZ", 250, 250)),
+            Some(RealtimeStatus::Unconfirmed)
+        );
+    }
 }

@@ -4,13 +4,13 @@
 //! cargo run --release --example mock_observer -- [--port 30000] [--seconds 600] [--speed 1]
 //! ```
 //!
-//! Streams 6 channels at 250 SPS in 100 ms packets, byte-identical to
-//! Observer's format, with a synthetic M~local event on EHZ at t = 60 s.
+//! Streams 6 channels at 250 SPS, byte-identical to Observer's format: 1 s
+//! events, or 100 ms packets after an exact `AT+REALTIME=1\r\n`, with a synthetic M~local event on EHZ at t = 60 s.
 //! `--speed N` sends N times faster than real time (0 = unpaced).
 
-use anyshake_spsc_bridge::synth::{Arrival, MockStation, Synth};
+use anyshake_spsc_bridge::synth::{Arrival, CommandHandling, MockStation, Synth};
 use std::net::TcpListener;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn main() {
     let mut port = 30000u16;
@@ -42,8 +42,8 @@ fn main() {
     let mock = MockStation {
         channels: vec!["EHZ", "EHE", "EHN", "ENZ", "ENE", "ENN"],
         sample_rate: 250,
-        packet_samples: 25,
-        packets: seconds * 10,
+        realtime_samples: 25,
+        seconds,
         start_ms: now_ms,
         synths: (0..6)
             .map(|c| {
@@ -57,14 +57,16 @@ fn main() {
             .collect(),
         skip_packets: vec![],
         corrupt_packets: vec![],
-        pace: if speed > 0.0 {
-            Duration::from_secs_f64(0.1 / speed)
-        } else {
-            Duration::ZERO
-        },
+        speed,
+        command: CommandHandling::Observer,
     };
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind");
     eprintln!("mock_observer listening on 127.0.0.1:{port}, {seconds} s of data at {speed}x");
-    let lines = mock.serve_one(&listener).expect("serve");
-    eprintln!("mock_observer done, {lines} lines sent");
+    let (lines, realtime) = mock.serve_one(&listener).expect("serve");
+    let mode = if realtime {
+        "realtime (100 ms packets)"
+    } else {
+        "normal (1 s events)"
+    };
+    eprintln!("mock_observer done, {lines} lines sent, mode {mode}");
 }

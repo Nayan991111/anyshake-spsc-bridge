@@ -104,6 +104,16 @@ impl Synth {
     }
 }
 
+/// How the mock treats the client's realtime command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandHandling {
+    /// As Observer 1b42816: one `read()`, switched only if the bytes are
+    /// exactly `AT+REALTIME=1\r\n`.
+    Observer,
+    /// Never switches, whatever the client sends.
+    Ignore,
+}
+
 /// What the mock station sends.
 #[derive(Debug, Clone)]
 pub struct MockStation {
@@ -111,38 +121,54 @@ pub struct MockStation {
     pub channels: Vec<&'static str>,
     /// Sample rate in Hz.
     pub sample_rate: u32,
-    /// Samples per channel per packet.
-    pub packet_samples: usize,
-    /// Number of packets to send.
-    pub packets: usize,
+    /// Samples per channel per device packet, used once the client has
+    /// switched to realtime. Without the switch, events carry exactly one
+    /// second (`sample_rate` samples), as Observer's normal bus does.
+    pub realtime_samples: usize,
+    /// Seconds of data to send.
+    pub seconds: usize,
     /// Timestamp of the first sample, Unix ms.
     pub start_ms: i64,
     /// Per-channel generators (same order as `channels`).
     pub synths: Vec<Synth>,
-    /// Packet indices to skip entirely (simulated data gaps).
+    /// Packet indices (in the active mode) to skip entirely (data gaps).
     pub skip_packets: Vec<usize>,
     /// Packet indices whose first line gets a corrupted checksum.
     pub corrupt_packets: Vec<usize>,
-    /// Pause between packets (zero streams as fast as possible).
-    pub pace: Duration,
+    /// Multiple of real time to stream at; `0.0` sends as fast as possible.
+    /// Pacing sleeps one packet duration divided by `speed` after each packet.
+    pub speed: f64,
+    /// Realtime command handling.
+    pub command: CommandHandling,
 }
 
 impl MockStation {
     /// Serves exactly one client on `listener`, emulating Observer's
-    /// Forwarder byte for byte. A realtime command from the client is
-    /// accepted and ignored. Returns the number of lines written.
-    pub fn serve_one(mut self, listener: &TcpListener) -> io::Result<u64> {
+    /// Forwarder byte for byte. Returns `(lines written, realtime active)`.
+    ///
+    /// Observer subscribes a new client to the normal bus and only switches
+    /// when it reads the command; this mock waits up to 200 ms for the
+    /// command before sending anything, so no 1 s event precedes the switch.
+    pub fn serve_one(mut self, listener: &TcpListener) -> io::Result<(u64, bool)> {
         let (mut sock, _) = listener.accept()?;
         sock.set_nodelay(true)?;
-        sock.set_read_timeout(Some(Duration::from_millis(50)))?;
+        sock.set_read_timeout(Some(Duration::from_millis(200)))?;
         let mut cmd = [0u8; 64];
-        let _ = sock.read(&mut cmd);
+        let n = sock.read(&mut cmd).unwrap_or(0);
+        let realtime = self.command == CommandHandling::Observer
+            && &cmd[..n] == crate::forwarder::CMD_REALTIME_ON;
 
+        let samples = if realtime {
+            self.realtime_samples
+        } else {
+            self.sample_rate as usize
+        };
+        let packets = self.seconds * self.sample_rate as usize / samples;
         let mut buf = Vec::with_capacity(64 * 1024);
-        let mut data = vec![0i32; self.packet_samples];
+        let mut data = vec![0i32; samples];
         let mut lines = 0u64;
-        let period_ms = 1000.0 * self.packet_samples as f64 / f64::from(self.sample_rate);
-        for p in 0..self.packets {
+        let period_ms = 1000.0 * samples as f64 / f64::from(self.sample_rate);
+        for p in 0..packets {
             buf.clear();
             let ts = self.start_ms + (p as f64 * period_ms).round() as i64;
             for (c, code) in self.channels.iter().enumerate() {
@@ -168,12 +194,12 @@ impl MockStation {
             }
             sock.write_all(&buf)?;
             lines += self.channels.len() as u64;
-            if !self.pace.is_zero() {
-                std::thread::sleep(self.pace);
+            if self.speed > 0.0 {
+                std::thread::sleep(Duration::from_secs_f64(period_ms / 1000.0 / self.speed));
             }
         }
         sock.flush()?;
-        Ok(lines)
+        Ok((lines, realtime))
     }
 }
 
@@ -187,6 +213,50 @@ mod tests {
         let mut b = XorShift64Star::new(42);
         for _ in 0..1000 {
             assert_eq!(a.next_u64(), b.next_u64());
+        }
+    }
+
+    /// The mock must accept and reject exactly what Observer 1b42816 does
+    /// (anyshake/observer#45): one read, exact CRLF command.
+    #[test]
+    fn mock_switches_only_on_observers_exact_command() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpStream;
+        let cases: [(&[&[u8]], bool); 4] = [
+            (&[b"AT+REALTIME=1\r\n"], true),
+            (&[b"AT+REALTIME", b"=1\r\n"], false),
+            (&[b"AT+REALTIME=1\n"], false),
+            (&[b"AT+REALTIME=0\r\nAT+REALTIME=1\r\n"], false),
+        ];
+        for (writes, expect_realtime) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mock = MockStation {
+                channels: vec!["EHZ"],
+                sample_rate: 250,
+                realtime_samples: 25,
+                seconds: 1,
+                start_ms: 0,
+                synths: vec![Synth::new(1, 250.0, 10.0, vec![])],
+                skip_packets: vec![],
+                corrupt_packets: vec![],
+                speed: 0.0,
+                command: CommandHandling::Observer,
+            };
+            let server = std::thread::spawn(move || mock.serve_one(&listener).unwrap());
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.set_nodelay(true).unwrap();
+            for w in writes {
+                c.write_all(w).unwrap();
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            let mut first = String::new();
+            BufReader::new(&c).read_line(&mut first).unwrap();
+            let (_, realtime) = server.join().unwrap();
+            assert_eq!(realtime, expect_realtime, "{writes:?}");
+            let mut out = [0i32; 300];
+            let p = crate::forwarder::parse_line(first.as_bytes(), &mut out).unwrap();
+            assert_eq!(p.len, if expect_realtime { 25 } else { 250 }, "{writes:?}");
         }
     }
 

@@ -1,22 +1,17 @@
 //! End-to-end: a mock AnyShake Observer streams protocol-exact packets over
 //! a real TCP socket into the full reader / ring / DSP pipeline.
 
-use anyshake_spsc_bridge::pipeline::{run_session, Config, Event};
-use anyshake_spsc_bridge::synth::{Arrival, MockStation, Synth};
+use anyshake_spsc_bridge::pipeline::{run_session, Config, Event, RealtimeStatus, Report};
+use anyshake_spsc_bridge::synth::{Arrival, CommandHandling, MockStation, Synth};
 use std::net::TcpListener;
-use std::time::Duration;
 
 const FS: u32 = 250;
 const START_MS: i64 = 1_795_763_567_516;
 const CHANNELS: [&str; 6] = ["EHZ", "EHE", "EHN", "ENZ", "ENE", "ENN"];
 const EVENT_S: f64 = 60.0;
 
-fn station(
-    packet_samples: usize,
-    seconds: usize,
-    skip: Vec<usize>,
-    corrupt: Vec<usize>,
-) -> MockStation {
+/// 120 s of 6-channel data; 100 ms (25-sample) packets once realtime is on.
+fn station(command: CommandHandling, skip: Vec<usize>, corrupt: Vec<usize>) -> MockStation {
     let quake = Arrival {
         onset_s: EVENT_S,
         amplitude: 3000.0,
@@ -32,17 +27,18 @@ fn station(
     MockStation {
         channels: CHANNELS.to_vec(),
         sample_rate: FS,
-        packet_samples,
-        packets: seconds * FS as usize / packet_samples,
+        realtime_samples: 25,
+        seconds: 120,
         start_ms: START_MS,
         synths,
         skip_packets: skip,
         corrupt_packets: corrupt,
-        pace: Duration::from_micros(200),
+        speed: 500.0,
+        command,
     }
 }
 
-fn run(mock: MockStation, realtime: bool) -> (anyshake_spsc_bridge::pipeline::Report, Vec<Event>) {
+fn run(mock: MockStation, realtime: bool) -> (Report, Vec<Event>, bool) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let server = std::thread::spawn(move || mock.serve_one(&listener).unwrap());
@@ -53,8 +49,8 @@ fn run(mock: MockStation, realtime: bool) -> (anyshake_spsc_bridge::pipeline::Re
     };
     let mut events = Vec::new();
     let report = run_session(&cfg, |e| events.push(e)).unwrap();
-    server.join().unwrap();
-    (report, events)
+    let (_, mock_realtime) = server.join().unwrap();
+    (report, events, mock_realtime)
 }
 
 fn onset_s(e: &Event) -> Option<f64> {
@@ -66,21 +62,17 @@ fn onset_s(e: &Event) -> Option<f64> {
     }
 }
 
-#[test]
-fn realtime_stream_detects_the_event_with_a_clean_link() {
-    // 100 ms packets (25 samples) for 120 s: 1200 packets x 6 channels.
-    let (report, events) = run(station(25, 120, vec![], vec![]), true);
-    assert_eq!(report.lines_ok, 1200 * 6);
-    assert_eq!(
-        report.checksum_errors + report.parse_errors + report.overlong_lines,
-        0
-    );
-    assert_eq!(report.ring_overflows, 0);
-    assert_eq!(report.blocks_processed, 1200 * 6);
-    for (chan, c) in &report.continuity {
-        assert_eq!((c.packets, c.gaps, c.overlaps), (1200, 0, 0), "{chan}");
-        assert_eq!(c.completeness(), 1.0);
-    }
+fn realtime_events(events: &[Event]) -> Vec<RealtimeStatus> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Realtime(s) => Some(*s),
+            _ => None,
+        })
+        .collect()
+}
+
+fn assert_single_detection(events: &[Event]) {
     let onsets: Vec<f64> = events.iter().filter_map(onset_s).collect();
     assert_eq!(
         onsets.len(),
@@ -92,6 +84,40 @@ fn realtime_stream_detects_the_event_with_a_clean_link() {
         "onset at {} s",
         onsets[0]
     );
+}
+
+#[test]
+fn realtime_switch_is_confirmed_and_the_event_detected() {
+    let (report, events, mock_realtime) =
+        run(station(CommandHandling::Observer, vec![], vec![]), true);
+    assert!(
+        mock_realtime,
+        "mock must have switched on the exact command"
+    );
+    assert_eq!(
+        realtime_events(&events),
+        [RealtimeStatus::Confirmed {
+            samples_per_packet: 25
+        }]
+    );
+    assert_eq!(
+        report.realtime,
+        Some(RealtimeStatus::Confirmed {
+            samples_per_packet: 25
+        })
+    );
+    assert_eq!(report.lines_ok, 1200 * 6);
+    assert_eq!(
+        report.checksum_errors + report.parse_errors + report.overlong_lines,
+        0
+    );
+    assert_eq!(report.ring_overflows, 0);
+    assert_eq!(report.blocks_processed, 1200 * 6);
+    for (chan, c) in &report.continuity {
+        assert_eq!((c.packets, c.gaps, c.overlaps), (1200, 0, 0), "{chan}");
+        assert_eq!(c.completeness(), 1.0);
+    }
+    assert_single_detection(&events);
     let closed = events
         .iter()
         .filter(|e| matches!(e, Event::TriggerOff { .. }))
@@ -100,18 +126,34 @@ fn realtime_stream_detects_the_event_with_a_clean_link() {
 }
 
 #[test]
-fn one_second_events_give_the_same_detection() {
-    let (report, events) = run(station(250, 120, vec![], vec![]), false);
+fn ignored_realtime_request_is_reported_unconfirmed_and_detection_still_works() {
+    let (report, events, mock_realtime) =
+        run(station(CommandHandling::Ignore, vec![], vec![]), true);
+    assert!(!mock_realtime);
+    assert_eq!(realtime_events(&events), [RealtimeStatus::Unconfirmed]);
+    assert_eq!(report.realtime, Some(RealtimeStatus::Unconfirmed));
     assert_eq!(report.lines_ok, 120 * 6);
-    let onsets: Vec<f64> = events.iter().filter_map(onset_s).collect();
-    assert_eq!(onsets.len(), 1);
-    assert!((EVENT_S..EVENT_S + 0.25).contains(&onsets[0]));
+    assert_single_detection(&events);
+}
+
+#[test]
+fn no_verdict_when_realtime_is_not_requested() {
+    let (report, events, mock_realtime) =
+        run(station(CommandHandling::Observer, vec![], vec![]), false);
+    assert!(!mock_realtime);
+    assert!(realtime_events(&events).is_empty());
+    assert_eq!(report.realtime, None);
+    assert_eq!(report.lines_ok, 120 * 6);
+    assert_single_detection(&events);
 }
 
 #[test]
 fn gaps_and_corruption_are_counted_exactly() {
     // Packet 300 never sent (all channels); packet 500's EHZ line corrupted.
-    let (report, events) = run(station(25, 120, vec![300], vec![500]), true);
+    let (report, events, _) = run(
+        station(CommandHandling::Observer, vec![300], vec![500]),
+        true,
+    );
     assert_eq!(report.checksum_errors, 1);
     assert_eq!(report.lines_ok, 1199 * 6 - 1);
     let ehz = &report.continuity["EHZ"];

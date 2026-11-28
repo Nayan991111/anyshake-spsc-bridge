@@ -59,7 +59,8 @@ flowchart LR
 | Causal Butterworth (bilinear, prewarped SOS) and `iirnotch`-equivalent mains notches | ✅ Implemented | 1 | `src/filter.rs` |
 | Classic STA/LTA (compensated O(1) sums, no start-up ratio), recursive STA/LTA (Withers et al. 1998), on/off hysteresis | ✅ Implemented | 1 | `src/trigger.rs` |
 | Two-thread station pipeline with reconnect and capped backoff; GNSS timestamps preserved, never re-stamped | ✅ Implemented | 1 | `src/pipeline.rs`, `src/main.rs` |
-| Mock Observer and deterministic synthetic seismograms (hardware-free testing) | ✅ Implemented | 1 | `src/synth.rs`, `examples/mock_observer.rs` |
+| Realtime-mode verdict from packet sizes: confirmed on the first sub-second packet, reported unconfirmed (never "failed") after 3 one-second packets, because a 1000 ms device packet interval is indistinguishable from the normal bus | ✅ Implemented | 1 | `src/pipeline.rs` |
+| Mock Observer: 1 s normal-bus events by default, device-sized packets only after the exact single-read `AT+REALTIME=1\r\n` that Observer `1b42816` accepts ([anyshake/observer#45](https://github.com/anyshake/observer/issues/45)); deterministic synthetic seismograms | ✅ Implemented | 1 | `src/synth.rs`, `examples/mock_observer.rs` |
 | Streaming McNamara & Buland PPSD vs Peterson NLNM/NHNM | 🔲 Specified | 1 | not yet |
 | Nakamura HVSR with SESAME reliability criteria | 🔲 Specified | 1 | not yet |
 | Polarization covariance gate (rectilinearity, Z-R coherence) | 🔲 Specified | 2 | not yet |
@@ -93,7 +94,9 @@ On the station host, point it at Observer's Forwarder (enabled by default on `lo
 | No start-up false trigger | Constant input for one LTA window | No ratio before the LTA window fills (v0.1 returned 10.0 on sample 1) |
 | No long-run drift | 21.6 M samples (24 h at 250 SPS) alternating 10⁶ / 10⁻³ amplitude | Ratio exact to 10⁻⁹; with uncompensated sums it collapses to 0 |
 | End-to-end over real TCP | Mock Observer, 6 ch × 250 SPS, 120 s, event at 60 s; then with one missing packet and one corrupted line | One trigger at 60.0-60.25 s; gaps counted to the exact sample; 1 checksum error; 0 ring overflows |
-| Tests are not vacuous | Mutations: wrong Butterworth Q, warm-up gate removed, compensation removed | Each mutation fails the suite |
+| Realtime switch is verified, not assumed | Mock that obeys the command, mock that ignores it, and no request; plus a 1 s event arriving before the switch | Confirmed (25 samples/packet), Unconfirmed, no verdict; the pre-switch 1 s event never yields a false verdict |
+| Mock matches Observer's command handling | The four byte patterns from anyshake/observer#45 sent over real TCP | Switches only on a single CRLF write, exactly as Observer does |
+| Tests are not vacuous | Mutations: wrong Butterworth Q, warm-up gate removed, compensation removed, realtime grace period shortened to 1 packet | Each mutation fails the suite |
 
 Reference data are regenerated with `python3 tools/gen_reference.py > tests/data/reference.txt` (NumPy, SciPy, ObsPy); CI needs no Python.
 

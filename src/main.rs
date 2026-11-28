@@ -4,7 +4,7 @@
 //! Runs until killed; reconnects with capped exponential backoff whenever
 //! Observer restarts or the link drops.
 
-use anyshake_spsc_bridge::pipeline::{run_session, Config, Event};
+use anyshake_spsc_bridge::pipeline::{run_session, Config, Event, RealtimeStatus};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -101,6 +101,12 @@ fn log(event: &Event) {
         Event::Overlap { channel, at_ms, samples } => {
             println!("overlap     chan={channel} at={} repeated_samples={samples}", utc(*at_ms as f64))
         }
+        Event::Realtime(RealtimeStatus::Confirmed { samples_per_packet }) => {
+            println!("realtime    status=confirmed samples_per_packet={samples_per_packet}")
+        }
+        Event::Realtime(RealtimeStatus::Unconfirmed) => println!(
+            "realtime    status=unconfirmed reason=\"only 1 s packets: request ignored, or device packet interval is 1000 ms\""
+        ),
     }
 }
 
