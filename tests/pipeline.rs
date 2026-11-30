@@ -178,3 +178,31 @@ fn gaps_and_corruption_are_counted_exactly() {
     // detector has re-warmed (10 s LTA).
     assert_eq!(events.iter().filter_map(onset_s).count(), 1);
 }
+
+/// A setting that is invalid for the stream's rate (a high-pass corner above
+/// Nyquist) must end the session with an error, not leave the reader
+/// counting overflows on a stream that never ends.
+#[test]
+fn invalid_setting_ends_the_session_promptly() {
+    let mut mock = station(CommandHandling::Observer, vec![], vec![]);
+    mock.seconds = 3600;
+    mock.speed = 1.0; // an hour at real time: never ends on its own
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        let _ = mock.serve_one(&listener); // fails once the client hangs up
+    });
+    let cfg = Config {
+        addr,
+        highpass_hz: 200.0,
+        ..Config::default()
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(run_session(&cfg, |_| {}).map(|_| ()));
+    });
+    let r = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("session must end within 10 s");
+    assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+}

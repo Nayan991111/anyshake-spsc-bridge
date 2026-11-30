@@ -146,6 +146,12 @@ fn main() -> ExitCode {
                     );
                 }
             }
+            // An invalid setting (or address) fails the same way every
+            // time, so report it once and stop instead of retrying.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
             Err(e) => eprintln!(
                 "session_err addr={} error=\"{e}\" retry_in_s={}",
                 cfg.addr,

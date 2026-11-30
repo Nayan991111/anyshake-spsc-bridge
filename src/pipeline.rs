@@ -18,7 +18,7 @@ use crate::ring::{self, Consumer, Producer};
 use crate::trigger::{ClassicStaLta, Hysteresis, Transition};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -457,6 +457,35 @@ fn reader_loop(
     }
 }
 
+/// Hands a block to its channel, creating the channel on first sight. On a
+/// sample-rate change the open trigger is closed at its last sample and the
+/// filters restart at the new rate, while the continuity totals carry on.
+fn route(
+    channels: &mut BTreeMap<String, ChannelState>,
+    cfg: &Config,
+    block: &Block,
+    sink: &mut dyn FnMut(Event),
+) -> io::Result<()> {
+    let code = block.channel();
+    match channels.get_mut(code) {
+        None => {
+            channels.insert(code.to_owned(), ChannelState::new(cfg, code, block.fs)?);
+        }
+        Some(state) if state.fs != block.fs => {
+            state.break_segment(code, sink);
+            let continuity = std::mem::take(&mut state.continuity);
+            *state = ChannelState::new(cfg, code, block.fs)?;
+            state.continuity = continuity;
+        }
+        Some(_) => {}
+    }
+    channels
+        .get_mut(code)
+        .expect("present")
+        .process(block, sink);
+    Ok(())
+}
+
 fn dsp_loop(
     cfg: &Config,
     mut rx: Consumer<Block, RING_BLOCKS>,
@@ -474,15 +503,7 @@ fn dsp_loop(
                         sink(Event::Realtime(v));
                     }
                 }
-                let code = block.channel();
-                if !channels.contains_key(code) {
-                    channels.insert(code.to_owned(), ChannelState::new(cfg, code, block.fs)?);
-                }
-                let state = channels.get_mut(code).expect("inserted above");
-                if state.fs != block.fs {
-                    *state = ChannelState::new(cfg, code, block.fs)?;
-                }
-                state.process(&block, sink);
+                route(&mut channels, cfg, &block, sink)?;
                 stats.blocks_processed.fetch_add(1, Ordering::Relaxed);
             }
             None => {
@@ -519,8 +540,18 @@ where
     let stats = Arc::new(Stats::default());
     let done = Arc::new(AtomicBool::new(false));
 
+    // If the DSP thread fails (an invalid setting for the stream's sample
+    // rate), shut the socket so the reader stops instead of counting
+    // overflows forever on a stream that never ends.
+    let shut = sock.try_clone()?;
     let (continuity, realtime) = thread::scope(|s| -> io::Result<_> {
-        let dsp = s.spawn(|| dsp_loop(cfg, rx, &stats, &done, &mut sink));
+        let dsp = s.spawn(|| {
+            let r = dsp_loop(cfg, rx, &stats, &done, &mut sink);
+            if r.is_err() {
+                let _ = shut.shutdown(Shutdown::Both);
+            }
+            r
+        });
         let reader_result = reader_loop(sock, tx, &stats, dsp.thread());
         done.store(true, Ordering::Release);
         dsp.thread().unpark();
@@ -590,6 +621,51 @@ mod tests {
                 samples_per_packet: 50
             })
         );
+    }
+
+    #[test]
+    fn rate_change_closes_the_trigger_and_keeps_continuity_totals() {
+        let cfg = Config {
+            mains_hz: None,
+            ..Config::default()
+        };
+        let mut channels = BTreeMap::new();
+        let mut events = Vec::new();
+        let mut sink = |e: Event| events.push(e);
+        let mut t = 0i64;
+        let mut send = |chs: &mut BTreeMap<String, ChannelState>,
+                        fs: u32,
+                        amp: i32,
+                        sink: &mut dyn FnMut(Event)| {
+            let mut b = block("EHZ", fs, (fs / 10) as u16);
+            for (i, v) in b.data[..usize::from(b.len)].iter_mut().enumerate() {
+                *v = if i % 2 == 0 { amp } else { -amp };
+            }
+            b.t0_ms = t;
+            t += 100;
+            route(chs, &cfg, &b, sink).unwrap();
+        };
+        for _ in 0..150 {
+            send(&mut channels, 250, 10, &mut sink); // 15 s quiet
+        }
+        for _ in 0..5 {
+            send(&mut channels, 250, 10_000, &mut sink); // loud: trigger opens
+        }
+        for _ in 0..10 {
+            send(&mut channels, 100, 10, &mut sink); // rate changes mid-trigger
+        }
+        let ons = events
+            .iter()
+            .filter(|e| matches!(e, Event::TriggerOn { .. }))
+            .count();
+        let offs = events
+            .iter()
+            .filter(|e| matches!(e, Event::TriggerOff { .. }))
+            .count();
+        assert_eq!((ons, offs), (1, 1), "{events:?}");
+        let c = &channels["EHZ"].continuity;
+        assert_eq!((c.packets, c.samples), (165, 155 * 25 + 10 * 10));
+        assert_eq!(channels["EHZ"].fs, 100);
     }
 
     #[test]
