@@ -56,3 +56,32 @@ jobs:
           toolchain: nightly
           components: miri
       - run: "cargo miri test --lib ring::"
+
+  conformance:
+    # Rebuilds the golden frames from the Explorer firmware's own source and
+    # decodes the simulator with Observer's own v3 reader, at pinned commits.
+    name: conformance (Explorer firmware dde90ce, Observer 1b42816)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Fetch upstream sources
+        run: |
+          git clone --quiet --filter=blob:none https://github.com/anyshake/explorer /tmp/explorer
+          git -C /tmp/explorer checkout --quiet dde90ce
+          git clone --quiet --filter=blob:none https://github.com/anyshake/observer /tmp/observer
+          git -C /tmp/observer checkout --quiet 1b42816
+      - name: Firmware golden frames regenerate byte for byte
+        run: |
+          tools/fw_golden/gen.sh /tmp/explorer
+          git diff --exit-code tests/data/explorer_fw_golden.txt
+      - name: Observer's v3 reader decodes the simulator exactly
+        run: |
+          tools/observer_v3/run.sh /tmp/observer 300
+          SEED=9 tools/observer_v3/run.sh /tmp/observer 300 --drop-every 7 --corrupt-every 11
+          tools/observer_v3/run.sh /tmp/observer 200 --ntp --sensors geophone --rate 100
