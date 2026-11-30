@@ -17,11 +17,14 @@
 //! * [`ppsd`]: McNamara & Buland PPSD equivalent to ObsPy's `PPSD`.
 //! * [`noise_models`]: Peterson (1993) NLNM / NHNM.
 //! * [`synth`]: deterministic synthetic seismograms and a mock Observer.
+//! * [`explorer`]: the Explorer's serial protocol v3 and a time-addressed
+//!   test signal, for driving an unmodified Observer without hardware.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
 pub mod continuity;
+pub mod explorer;
 pub mod filter;
 pub mod forwarder;
 pub mod noise_models;
