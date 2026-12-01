@@ -6,15 +6,15 @@
 ![Rust](https://img.shields.io/badge/RUST-1.75%2B-orange?style=for-the-badge&logo=rust)
 ![Passband](https://img.shields.io/badge/PASSBAND-0.5--27_Hz_%7C_6--CH-008080?style=for-the-badge)
 ![STA/LTA](https://img.shields.io/badge/STA%2FLTA-O%281%29_PER_SAMPLE_%7C_NO_PER--SAMPLE_ALLOCATION-brightgreen?style=for-the-badge)
-![Status](https://img.shields.io/badge/STATUS-v0.5_VERIFIED_ON_THE_OFFICIAL_OBSERVER_RELEASE_%7C_AWAITING_HARDWARE-orange?style=for-the-badge)
+![Status](https://img.shields.io/badge/STATUS-v0.6_LIVE_PPSD%2C_VERIFIED_ON_THE_OFFICIAL_OBSERVER_RELEASE_%7C_AWAITING_HARDWARE-orange?style=for-the-badge)
 ![License](https://img.shields.io/badge/LICENSE-MIT-blue?style=for-the-badge)
 [![CI](https://github.com/Nayan991111/anyshake-spsc-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/Nayan991111/anyshake-spsc-bridge/actions/workflows/ci.yml)
 
-> **Deployment Status:** `v0.5: Forwarder ingestion, continuity audit, trigger path and PPSD engine, each verified against AnyShake Observer, SciPy or ObsPy; the official Observer v4.12.0 release runs unmodified on a firmware-exact Explorer simulator, sample-exact on Linux and Apple silicon`. *AnyShake Explorer (E-C111G) evaluation unit shipped; Phase 1 station commissioning and the 10-day baseline evaluation agreed with the AnyShake Team follow on arrival.*
+> **Deployment Status:** `v0.6: Forwarder ingestion, continuity audit, trigger path and live PPSD, each verified against AnyShake Observer, SciPy or ObsPy; the official Observer v4.12.0 release runs unmodified on a firmware-exact Explorer simulator, sample-exact on Linux and Apple silicon`. *AnyShake Explorer (E-C111G) evaluation unit shipped; Phase 1 station commissioning and the 10-day baseline evaluation agreed with the AnyShake Team follow on arrival.*
 
 `anyshake-spsc-bridge` is an optional, **downstream companion daemon** written in **Rust** for the [**AnyShake Project**](https://anyshake.org/) by SensePlex Limited. It attaches to **AnyShake Observer's TCP Forwarder Service** on `127.0.0.1` and **does not modify, replace or duplicate** any Observer service (SeedLink, Archiver, MiniSEED, QuakeSense, TCP Forwarder, Nexus). Observer remains the core station server. This crate is built to add four capabilities on top of it; the status table below says exactly which exist today:
 
-1. **Streaming site-quality certification:** McNamara & Buland PPSD against Peterson's NLNM/NHNM, and Nakamura HVSR, computed live instead of through offline MiniSEED export and ObsPy scripts. *The PPSD engine exists and is bit-identical to ObsPy; its live daemon wiring and HVSR are pending.*
+1. **Streaming site-quality certification:** McNamara & Buland PPSD against Peterson's NLNM/NHNM, and Nakamura HVSR, computed live instead of through offline MiniSEED export and ObsPy scripts. *The PPSD runs live in the daemon and is bit-identical to ObsPy in the configuration tested (100 SPS, 600 s windows); HVSR is pending.*
 2. **6-channel polarization gating** of STA/LTA candidates, to suppress urban and structural false triggers. *Planned (Phase 2).*
 3. **WAN-outage resilience** through an `mmap` circular write-ahead log (WAL) that replays missed windows with their original GNSS timestamps (target: zero frames lost). *Planned (Phase 2).*
 4. **Low edge footprint**, so spectral and polarization analytics can run on a low-power ARM64 SBC alongside Observer. *Measured on an Apple M4; the station host is measured in Phase 1.*
@@ -33,15 +33,16 @@ flowchart LR
     H --> F["Causal HP 0.5 Hz (order 4)<br/>+ 50/100 Hz notches"]
     F --> S["Classic STA/LTA<br/>+ on/off hysteresis"]
     S -->|"candidate onset"| Q["Polarization gate<br/>rectilinearity · Z-R coherence"]
-    H --> E["Welch PPSD vs NLNM/NHNM<br/>+ HVSR · SESAME criteria"]
+    H --> E["Live PPSD, worker thread<br/>vs NLNM/NHNM"]
+    H --> V["HVSR · SESAME criteria"]
     D -->|"pop"| W[("mmap circular WAL<br/>flash-wear batched")]
     W -->|"replay on WAN restore"| K["Apache Kafka (KRaft)<br/>→ TimescaleDB / remote archive"]
 
     classDef done fill:#dafbe1,stroke:#1a7f37,stroke-width:2px,color:#0b3d17
     classDef planned fill:#f6f8fa,stroke:#8c959f,stroke-width:1.5px,stroke-dasharray:5 3,color:#24292f
     classDef external fill:#ddf4ff,stroke:#0969da,stroke-width:1.5px,color:#0a3069
-    class C,D,H,F,S done
-    class E,Q,W,K planned
+    class C,D,H,F,S,E done
+    class V,Q,W,K planned
     class A,B,P external
 ```
 
@@ -65,7 +66,8 @@ flowchart LR
 | Software Explorer over TCP for an **unmodified** Observer: GNSS (system UTC) or NTP time, 3- or 6-channel, any v3 rate, drop and corruption injection; device id `SIM1` so simulated data is never mistaken for a station | ✅ Implemented | 1 | `examples/explorer_sim.rs` |
 | Time-addressed test signal (pure function of seed, channel and absolute sample index; IEEE-exact on every platform) and checkers that verify Observer's Forwarder (TCP) and SeedLink 3 (miniSEED 2, INT16/INT32) output sample by sample | ✅ Implemented | 1 | `src/explorer.rs`, `examples/observer_check.rs`, `examples/seedlink_check.rs` |
 | One-command end to end with the official Observer release: download, SHA-256 check against the published digest, simulator, Forwarder, SeedLink and daemon trigger timing | ✅ Implemented | 1 | `tools/observer_e2e/run.sh` |
-| McNamara & Buland PPSD engine, equivalent to ObsPy `PPSD` (Welch, response correction, octave smoothing, 1 dB histogram); streaming windows that skip gaps rather than zero-fill | ✅ Implemented (library; daemon wiring pending) | 1 | `src/spectral.rs`, `src/ppsd.rs` |
+| McNamara & Buland PPSD engine, equivalent to ObsPy `PPSD` (Welch, response correction, octave smoothing, 1 dB histogram); streaming windows that restart at gaps rather than zero-fill | ✅ Implemented | 1 | `src/spectral.rs`, `src/ppsd.rs` |
+| Live PPSD in the daemon (`--ppsd EHZ,EHN,EHE`): computed on its own thread so a window never delays triggering; each window logged against NLNM/NHNM where they are defined (0.5 to 10 Hz of the passband) and appended to CSV (`--ppsd-out DIR`) | ✅ Implemented | 1 | `src/pipeline.rs`, `src/main.rs`, `examples/ppsd_check.rs` |
 | E-C111G instrument response from Observer's own StationXML template; Peterson (1993) NLNM / NHNM | ✅ Implemented | 1 | `src/response.rs`, `src/noise_models.rs` |
 | Nakamura HVSR with SESAME reliability criteria | 🔲 Specified | 1 | not yet |
 | Polarization covariance gate (rectilinearity, Z-R coherence) | 🔲 Specified | 2 | not yet |
@@ -89,7 +91,8 @@ tools/observer_e2e/run.sh v4.12.0 linux_amd64          # Apple silicon: darwin_a
 On the station host, point it at Observer's Forwarder (enabled by default on `localhost:30000`):
 
 ```bash
-./target/release/anyshake-spsc-bridge --addr 127.0.0.1:30000 --channels EHZ --on 3.5 --off 1.5
+./target/release/anyshake-spsc-bridge --addr 127.0.0.1:30000 --channels EHZ --on 3.5 --off 1.5 \
+    --ppsd EHZ,EHN,EHE --ppsd-out ./ppsd          # hourly PPSD windows, 50% overlap
 ```
 
 ---
@@ -107,6 +110,8 @@ On the station host, point it at Observer's Forwarder (enabled by default on `lo
 | End-to-end over real TCP | Mock Observer, 6 ch × 250 SPS, 120 s, event at 60 s; then with one missing packet and one corrupted line | One trigger at 60.0-60.25 s; gaps counted to the exact sample; 1 checksum error; 0 ring overflows. With the gap at 50.1 s the re-warmed LTA first exists at 60.096 s, after the event began, so that detection is reported `censored` |
 | Realtime switch is verified, not assumed | Mock that obeys the command, mock that ignores it, and no request; plus a 1 s event arriving before the switch | Confirmed (25 samples/packet), Unconfirmed, no verdict; the pre-switch 1 s event never yields a false verdict |
 | Mock matches Observer's command handling | The four byte patterns from anyshake/observer#45 sent over real TCP | Switches only on a single CRLF write, exactly as Observer does |
+| Live PPSD equals the engine | Mock Observer, 120 s, 60 s windows on EHZ (velocity) and ENZ (acceleration); then with a missing packet and a corrupted line | Windows at 0, 30 and 60 s, **identical** to the engine run offline on the samples sent; with gaps, windows restart after each gap (30.1 s, and 50.1 s on EHZ) and never span one. Dropping the reset or freezing the window clock fails the tests |
+| Live PPSD through the official Observer | `tools/observer_e2e/run.sh`: daemon with `--ppsd EHZ,ENZ --ppsd-length 60` on Observer v4.12.0; `ppsd_check` recomputes each logged window from the test signal at its start time | Every window's 81 bins print identically |
 | PPSD matches ObsPy | ObsPy `PPSD` on two 900 s E-C111G channels (EHZ velocity, ENZ acceleration), 100 SPS, 600 s windows; traces generated bit-identically in Rust and Python | Smoothed PSD **bit-identical** (388 of 388 float32 values, 0 ulp); histogram identical; Welch PSD within 1.2×10⁻¹⁴ of `matplotlib.mlab.psd` |
 | E-C111G metadata is self-consistent | Observer's StationXML template: A0, poles, gains; ObsPy evalresp vs bare poles and zeros | \|H(4.5 Hz)\| = 1 within 1.4×10⁻⁸; poles give 0.500 Hz, h = 0.707 and 27.0 Hz; evalresp equals poles and zeros within 7.7×10⁻¹⁶ |
 | Noise models match ObsPy | Peterson NLNM / NHNM tables vs ObsPy `get_nlnm` / `get_nhnm`, 101 points each | Within 4.1×10⁻⁴ dB (ObsPy stores rounded periods and values) |
@@ -132,7 +137,7 @@ This follows McNamara & Buland (2004):
 * **Segmentation:** 1-hour windows with 50% overlap. Each window is split into segments of `nfft = prev_pow_2(N / 4)` samples with 75% overlap, as ObsPy does. At 250 SPS that is 24 segments of 131 072 samples (8.7 min); McNamara & Buland's 13 segments of 15 min are not reproduced exactly because of the power-of-two truncation.
 * **Per segment:** linear detrend, 10% cosine taper, FFT; segments averaged; then division by the instrument's power response re-expressed for acceleration input, giving dB re 1 (m/s²)²/Hz.
 * **Smoothing and binning:** arithmetic mean of the **dB values** over full-octave period bins at ⅛-octave steps (ObsPy's convention), stored as float32, then 1 dB histogram bins from -200 to -50 dB.
-* **Reference:** results are compared with Peterson's (1993) NLNM/NHNM; day/night and calm/windy baselines are compared in the Phase 1 report.
+* **Reference:** results are compared with Peterson's (1993) NLNM/NHNM where those are defined (periods from 0.1 s, so up to 10 Hz); day/night and calm/windy baselines are compared in the Phase 1 report.
 * **No high-pass filter is applied before the PPSD.** A 0.5 Hz high-pass would bias power at the lower band edge, which is exactly the band being certified. Thermal drift below 0.05 Hz falls outside the reported band and is handled by detrending and tapering.
 
 ### 2. Horizontal-to-Vertical Spectral Ratio (HVSR)
@@ -208,7 +213,7 @@ Measured on an Apple M4 (MacBook Air, 10 cores, macOS 27.2.1, rustc 1.92.0, rele
 |---|---|---|
 | Peak memory of the daemon (ingestion and trigger) | **3.11 MB** maximum resident set, 2.36 MB peak footprint | `/usr/bin/time -l` while processing a 6-channel 250 SPS realtime stream |
 | CPU at 6 ch × 250 SPS, 3 channels triggered | ≈ 0.0024% of one core (≈ 24 µs per second) | Derived from the measured per-line, per-handoff and per-sample costs |
-| PPSD, one 1 h window at 250 SPS | 61 ms (once per 30 min per channel) | Measured; the engine also holds 3.6 MB of samples per PPSD channel |
+| PPSD, one 1 h window at 250 SPS | 61 ms (once per 30 min per channel), on its own thread | Measured. Each PPSD channel holds one window as `f64`: 900 000 × 8 B = 7.2 MB at 250 SPS. The daemon's peak memory with PPSD enabled is not yet measured; the 3.11 MB above is without it |
 | Ring overflows when paced (achieved 77× and 739× real time) | **0** | Mock Observer, 6 ch × 250 SPS, 120 s and 300 s |
 | Ring overflows under an unpaced flood | **0** at 16 124× real time on the M4; non-zero on a 2-vCPU cloud VM | Overflows are counted, never stalled on: Observer disconnects clients that stall |
 | Urban false-trigger reduction | Target > 70% vs single-channel STA/LTA | Phase 2 (polarization gate); manually reviewed 10-day catalog |
@@ -226,7 +231,7 @@ Measured on an Apple M4 (MacBook Air, 10 cores, macOS 27.2.1, rustc 1.92.0, rele
   - [ ] At least 10 consecutive days of uninterrupted monitoring and data-quality evaluation.
   - [ ] An **Initial Technical Report** to the AnyShake Team covering:
     - station uptime, RS-232/RS-485 link stability and waveform continuity;
-    - 0.5-27 Hz PPSD against NLNM/NHNM, for day/night and calm/windy periods;
+    - 0.5-27 Hz PPSD, compared with NLNM/NHNM where those are defined (periods from 0.1 s, so 0.5 to 10 Hz), for day/night and calm/windy periods;
     - a 6-channel HVSR baseline of Pier A-01;
     - GNSS timing accuracy and clock drift, measured rather than assumed.
 - [ ] **Phase 2 (Scope Agreed Jointly after Phase 1 Evaluation):** The polarization gate, `mmap` WAL with Kafka replay, the `anyshake-hil-bench` replay suite, and open coastal Bengal Basin noise-floor and microseism datasets with a pre-print (`arXiv physics.geo-ph / cs.DC`).
