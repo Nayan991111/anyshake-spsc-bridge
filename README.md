@@ -1,6 +1,6 @@
 # ⚡ anyshake-spsc-bridge
 
-### **Non-Intrusive Rust Companion for AnyShake Observer: Lock-Free SPSC Ingestion, Verified STA/LTA Triggering and an ObsPy-Equivalent PPSD Engine (NLNM/NHNM) for the 0.5-27 Hz Passband; HVSR, Polarization and WAL Planned**
+### **Non-Intrusive Rust Companion for AnyShake Observer: Lock-Free SPSC Ingestion, Verified STA/LTA Triggering and an ObsPy-Equivalent PPSD Engine (NLNM/NHNM) for the 0.5-27 Hz Passband; HVSR, Polarization Gating and a Crash-Consistent WAL on a Dated Build Schedule**
 
 ![Platform](https://img.shields.io/badge/PLATFORM-ARM64_LINUX_%7C_APPLE_SILICON-black?style=for-the-badge&logo=linux)
 ![Rust](https://img.shields.io/badge/RUST-1.75%2B-orange?style=for-the-badge&logo=rust)
@@ -12,12 +12,12 @@
 
 > **Deployment Status:** `v0.6: Forwarder ingestion, continuity audit, trigger path and live PPSD, each verified against AnyShake Observer, SciPy or ObsPy; the official Observer v4.12.0 release runs unmodified on a firmware-exact Explorer simulator, sample-exact on Linux and Apple silicon`. *AnyShake Explorer (E-C111G) evaluation unit shipped; Phase 1 station commissioning and the 10-day baseline evaluation agreed with the AnyShake Team follow on arrival.*
 
-`anyshake-spsc-bridge` is an optional, **downstream companion daemon** written in **Rust** for the [**AnyShake Project**](https://anyshake.org/) by SensePlex Limited. It attaches to **AnyShake Observer's TCP Forwarder Service** on `127.0.0.1` and **does not modify, replace or duplicate** any Observer service (SeedLink, Archiver, MiniSEED, QuakeSense, TCP Forwarder, Nexus). Observer remains the core station server. This crate is built to add four capabilities on top of it; the status table below says exactly which exist today:
+`anyshake-spsc-bridge` is an optional, **downstream companion daemon** written in **Rust** for the [**AnyShake Project**](https://anyshake.org/) by SensePlex Limited. It attaches to **AnyShake Observer's TCP Forwarder Service** on `127.0.0.1` and **does not modify, replace or duplicate** any Observer service (SeedLink, Archiver, MiniSEED, QuakeSense, TCP Forwarder, Nexus). Observer remains the core station server. This crate adds four capabilities on top of it. Each is either built and verified today or on a dated build schedule with a stated acceptance test ([engineering schedule](#engineering-schedule)); nothing is reported as done before its test passes:
 
-1. **Streaming site-quality certification:** McNamara & Buland PPSD against Peterson's NLNM/NHNM, and Nakamura HVSR, computed live instead of through offline MiniSEED export and ObsPy scripts. *The PPSD runs live in the daemon and is bit-identical to ObsPy in the configuration tested (100 SPS, 600 s windows); HVSR is pending.*
-2. **6-channel polarization gating** of STA/LTA candidates, to suppress urban and structural false triggers. *Planned (Phase 2).*
-3. **WAN-outage resilience** through an `mmap` circular write-ahead log (WAL) that replays missed windows with their original GNSS timestamps (target: zero frames lost). *Planned (Phase 2).*
-4. **Low edge footprint**, so spectral and polarization analytics can run on a low-power ARM64 SBC alongside Observer. *Measured on an Apple M4; the station host is measured in Phase 1.*
+1. **Streaming site-quality certification:** McNamara & Buland PPSD against Peterson's NLNM/NHNM, and Nakamura HVSR, computed live instead of through offline MiniSEED export and ObsPy scripts. *PPSD: built, runs live in the daemon, bit-identical to ObsPy in the configuration tested (100 SPS, 600 s windows). HVSR: milestone M1, target 15 Dec 2026.*
+2. **6-channel polarization gating** of STA/LTA candidates, to suppress urban and structural false triggers. *Milestone M3: built and validated on synthetic wavefields by 31 Jan 2027; field evaluation on the Phase 1 catalog.*
+3. **WAN-outage resilience** through an `mmap` circular write-ahead log (WAL) that replays missed windows with their original GNSS timestamps (target: zero frames lost). *Milestone M2, target 31 Dec 2026.*
+4. **Low edge footprint**, so spectral and polarization analytics can run on a low-power ARM64 SBC alongside Observer. *Measured on an Apple M4; the station host is measured at commissioning (M4).*
 
 ---
 
@@ -205,7 +205,7 @@ The sums are Neumaier-compensated, so adding and removing tens of millions of te
 | **4.3b** SPSC handoff, reader → DSP thread, one-way | This crate | 175 ns for the 4 KiB packet block actually moved (33.5 ns for an 8 B value) | Measured, cross-thread ping-pong, threads not pinned |
 | **4.3c** HP + 2 notches + STA/LTA + hysteresis | This crate | 7.5 ns per sample, ≈ 0.19 µs per 25-sample line | Measured |
 | **4.3** Downstream path for one 6-channel event, 3 channels triggered | This crate | **≈ 2.4 µs**, about 0.0024% of the 100 ms packet period | Sum of the above (6 parses, 6 handoffs, 3 × 25 DSP samples) |
-| **4.3d** WAL write + Kafka serialization | This crate | not yet | Phase 2, not built |
+| **4.3d** WAL write + Kafka serialization | This crate | not yet built | Milestone M2 (target 31 Dec 2026); measured when built |
 
 Measured on an Apple M4 (MacBook Air, 10 cores, macOS 27.2.1, rustc 1.92.0, release build of `49c59b4`), median of 15 trials after a warm-up; raw output with p10/p90 in [`benchmarks/2026-11-28-apple-m4.txt`](benchmarks/2026-11-28-apple-m4.txt). The station host is measured separately in Phase 1. The system-level benefit is **not** earlier wall-clock arrival, since 4.2 is more than four orders of magnitude larger. The benefit is **deterministic tail latency** and headroom on a small edge host:
 
@@ -234,6 +234,17 @@ Measured on an Apple M4 (MacBook Air, 10 cores, macOS 27.2.1, rustc 1.92.0, rele
     - 0.5-27 Hz PPSD, compared with NLNM/NHNM where those are defined (periods from 0.1 s, so 0.5 to 10 Hz), for day/night and calm/windy periods;
     - a 6-channel HVSR baseline of Pier A-01;
     - GNSS timing accuracy and clock drift, measured rather than assumed.
+### Engineering schedule
+
+The software below is built and validated without hardware, ahead of need; deploying it on the station follows the phases agreed with the AnyShake Team. Each milestone is marked done only when its acceptance test passes in CI or in the Phase 1 report.
+
+| Milestone | Deliverable | Acceptance test | Target | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| **M1** | Nakamura HVSR (Konno-Ohmachi smoothing, window selection) with the SESAME (2004) reliability and clear-peak criteria, live in the daemon | Same windows as an independent reference implementation: H/V curve agreement to a stated numerical tolerance and identical criterion-by-criterion SESAME verdicts; synthetic layered-site cases with a known resonance | 15 Dec 2026 | Scheduled |
+| **M2** | `mmap` circular write-ahead log with replay at original GNSS timestamps | Crash fuzzing: process killed at random points, recovery yields an exact prefix of what was written; forced link-down replay through the official Observer end to end with **0** frames lost, checked sample by sample | 31 Dec 2026 | Scheduled |
+| **M3** | 6-channel polarization gate on STA/LTA candidates | Stage A: ROC on synthetic body-wave and structural-resonance wavefields (31 Jan 2027). Stage B: false-trigger reduction against a manually reviewed Phase 1 catalog, target > 70% | 31 Jan 2027 (A) | Scheduled |
+| **M4** | Station host footprint and timing | Peak memory with live PPSD and HVSR, CPU per second of data, and GNSS timestamp accuracy measured on the station host | At commissioning | Awaiting hardware |
+
 - [ ] **Phase 2 (Scope Agreed Jointly after Phase 1 Evaluation):** The polarization gate, `mmap` WAL with Kafka replay, the `anyshake-hil-bench` replay suite, and open coastal Bengal Basin noise-floor and microseism datasets with a pre-print (`arXiv physics.geo-ph / cs.DC`).
 
 ---
