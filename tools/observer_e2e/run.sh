@@ -19,8 +19,10 @@ fail() { echo "observer_e2e: FAIL: $*"; exit 1; }
 
 echo "== Observer $tag ($target): download and verify"
 base="https://github.com/anyshake/observer/releases/download/$tag"
-curl -fsSL -o "$work/obs.zip" "$base/$target.zip"
-curl -fsSL -o "$work/obs.dgst" "$base/$target.dgst"
+# GitHub's release CDN fails transiently now and then; retry before failing.
+fetch() { curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$1" "$2"; }
+fetch "$work/obs.zip" "$base/$target.zip"
+fetch "$work/obs.dgst" "$base/$target.dgst"
 unzip -q "$work/obs.zip" -d "$work/obs"
 want="$(sed -n 's/^SHA2-256=//p' "$work/obs.dgst" | tr -d '\r')"
 if command -v sha256sum >/dev/null; then got="$(sha256sum "$work/obs/observer" | cut -d' ' -f1)"
@@ -40,9 +42,9 @@ cargo build --quiet --release --manifest-path "$repo/Cargo.toml" --bins --exampl
 bin="$repo/target/release"
 
 echo "== start simulator and Observer"
-"$bin/examples/explorer_sim" --port 30100 > "$work/sim.log" 2>&1 & pids+=($!)
+"$bin/examples/explorer_sim" --port 30100 > "$work/sim.log" 2>&1 & pids+=($!); disown $!
 sleep 1
-( cd "$work" && exec ./obs/observer -config "$cfg" ) > "$work/observer.log" 2>&1 & pids+=($!)
+( cd "$work" && exec ./obs/observer -config "$cfg" ) > "$work/observer.log" 2>&1 & pids+=($!); disown $!
 for _ in $(seq 60); do
   grep -q "service forwarder is listening" "$work/observer.log" && \
   grep -q "service seedlink is listening" "$work/observer.log" && break
