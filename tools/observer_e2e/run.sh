@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # End to end with the official AnyShake Observer release, unmodified, on the
 # Explorer simulator. Verifies every sample Observer forwards (TCP Forwarder,
-# realtime and 1 s modes) and serves (SeedLink), and the bridge daemon's
-# trigger timing against the scripted events at each UTC minute.
+# realtime and 1 s modes) and serves (SeedLink), the bridge daemon's
+# trigger timing against the scripted events at each UTC minute, and its
+# live PPSD against the offline engine on the same samples.
 #
 # Usage: tools/observer_e2e/run.sh [release tag] [target]
 #   defaults: v4.12.0 and linux_amd64 (darwin_arm64_v8a on Apple silicon)
@@ -61,7 +62,8 @@ first=$(( (now + 12 + 59) / 60 * 60 ))
 run_s=$(( first + 60 + 8 - now ))
 "$bin/examples/observer_check" --seconds 60 > "$work/fwd.txt" 2>&1 & c1=$!
 "$bin/examples/seedlink_check" --seconds 60 > "$work/sl.txt" 2>&1 & c2=$!
-"$bin/anyshake-spsc-bridge" --channels EHZ,EHE,EHN > "$work/daemon.txt" 2>&1 & d=$!; pids+=($d)
+"$bin/anyshake-spsc-bridge" --channels EHZ,EHE,EHN --ppsd EHZ,ENZ --ppsd-length 60 --ppsd-out "$work/ppsd" \
+  > "$work/daemon.txt" 2>&1 & d=$!; pids+=($d)
 r1=0; wait $c1 || r1=$?
 r2=0; wait $c2 || r2=$?
 tail -8 "$work/fwd.txt"; tail -8 "$work/sl.txt"
@@ -78,7 +80,7 @@ echo "== SeedLink wildcard selector (informational)"
 echo "== daemon triggers (waiting for $run_s s in total)"
 sleep $(( run_s > 90 ? run_s - 90 : 0 ))
 kill "$d" 2>/dev/null || true; wait "$d" 2>/dev/null || true
-grep -E "^(realtime|trigger_on|trigger_off)" "$work/daemon.txt" || true
+grep -E "^(realtime|trigger_on|trigger_off|ppsd)" "$work/daemon.txt" || true
 grep -q "realtime    status=confirmed samples_per_packet=25" "$work/daemon.txt" || fail "realtime switch not confirmed"
 # Scripted events start on each UTC minute with a 0.5 s rise. Every
 # uncensored onset must fall within 0.5 s after a minute, and each trigger
@@ -96,4 +98,6 @@ awk '
     if (n["EHZ"] < 2 || n["EHE"] < 2 || n["EHN"] < 2) { print "fewer than two onsets per channel"; bad = 1 }
     exit bad
   }' "$work/daemon.txt" || fail "trigger timing"
+echo "== daemon PPSD (60 s windows) against the offline engine"
+"$bin/examples/ppsd_check" --dir "$work/ppsd" --length 60 | tail -6 || fail "live PPSD differs from the offline engine"
 echo "observer_e2e: PASS (Observer $tag $target, binary $got)"
