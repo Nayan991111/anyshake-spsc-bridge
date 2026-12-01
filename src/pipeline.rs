@@ -14,12 +14,15 @@
 use crate::continuity::{Continuity, ContinuityTracker};
 use crate::filter::{butterworth, mains_notches, Band, Sos};
 use crate::forwarder::{parse_line, Frame, LineFramer, ParseError, CMD_REALTIME_ON};
+use crate::ppsd::{PpsdConfig, PpsdStream};
+use crate::response::Response;
 use crate::ring::{self, Consumer, Producer};
 use crate::trigger::{ClassicStaLta, Hysteresis, Transition};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -95,6 +98,12 @@ pub struct Config {
     pub mains_hz: Option<f64>,
     /// Notch quality factor.
     pub notch_q: f64,
+    /// Channels that get a live PPSD (empty: none). Each needs an `?H?`
+    /// (velocity) or `?N?` (acceleration) code to select the E-C111G
+    /// response, and holds one window of samples as `f64`.
+    pub ppsd_channels: Vec<String>,
+    /// PPSD window, overlap, smoothing and histogram settings.
+    pub ppsd: PpsdConfig,
 }
 
 impl Default for Config {
@@ -111,6 +120,8 @@ impl Default for Config {
             highpass_order: 4,
             mains_hz: Some(50.0),
             notch_q: 30.0,
+            ppsd_channels: Vec::new(),
+            ppsd: PpsdConfig::default(),
         }
     }
 }
@@ -164,6 +175,18 @@ pub enum Event {
     },
     /// Verdict on whether Observer honoured the realtime request.
     Realtime(RealtimeStatus),
+    /// One PPSD window: smoothed PSD in dB re 1 (m/s²)²/Hz, as ObsPy's
+    /// `PPSD` computes it, over a window of contiguous samples.
+    Ppsd {
+        /// Channel code.
+        channel: String,
+        /// Time of the window's first sample, Unix ms.
+        start_ms: i64,
+        /// Period of each value, seconds (shared by all windows).
+        periods_s: Arc<[f64]>,
+        /// Smoothed PSD per period bin, dB.
+        psd_db: Vec<f32>,
+    },
 }
 
 /// Whether Observer honoured `AT+REALTIME=1`, judged from packet sizes.
@@ -350,7 +373,8 @@ impl ChannelState {
         }
     }
 
-    fn process(&mut self, block: &Block, sink: &mut dyn FnMut(Event)) {
+    /// Audits continuity and runs the trigger; returns the continuity verdict.
+    fn process(&mut self, block: &Block, sink: &mut dyn FnMut(Event)) -> Continuity {
         let code = block.channel();
         let verdict = self
             .continuity
@@ -375,13 +399,13 @@ impl ChannelState {
                     at_ms: block.t0_ms,
                     samples,
                 });
-                return; // never feed repeated samples to the detector
+                return verdict; // never feed repeated samples to the detector
             }
         }
 
         let Some(cond) = self.conditioner.as_mut() else {
             self.index += u64::from(block.len);
-            return;
+            return verdict;
         };
         let (sta, hyst) = self
             .detector
@@ -426,6 +450,7 @@ impl ChannelState {
                 }
             }
         }
+        verdict
     }
 }
 
@@ -494,7 +519,7 @@ fn route(
     cfg: &Config,
     block: &Block,
     sink: &mut dyn FnMut(Event),
-) -> io::Result<()> {
+) -> io::Result<Continuity> {
     let code = block.channel();
     match channels.get_mut(code) {
         None => {
@@ -508,11 +533,88 @@ fn route(
         }
         Some(_) => {}
     }
-    channels
+    Ok(channels
         .get_mut(code)
         .expect("present")
-        .process(block, sink);
-    Ok(())
+        .process(block, sink))
+}
+
+/// Work for the PPSD thread.
+enum PpsdMsg {
+    /// Discard the partial window of a channel (gap, rate change).
+    Reset(String),
+    /// Contiguous samples of a channel.
+    Samples {
+        channel: String,
+        t0_ms: i64,
+        fs: u32,
+        data: Vec<i32>,
+    },
+}
+
+/// The E-C111G response for a channel, chosen by its SEED instrument code.
+fn response_for(code: &str) -> Result<Response, String> {
+    match code.as_bytes().get(1) {
+        Some(b'H') => Ok(Response::e_c111g_velocity()),
+        Some(b'N') => Ok(Response::e_c111g_acceleration()),
+        _ => Err(format!(
+            "PPSD channel {code}: instrument code must be H (velocity) or N (acceleration)"
+        )),
+    }
+}
+
+/// Computes PPSD windows off the DSP thread, so a window (61 ms on an M4,
+/// unmeasured on a station SBC) never delays triggering or fills the ring.
+/// Stops at the first error, which it reports.
+fn ppsd_worker(cfg: &PpsdConfig, rx: Receiver<PpsdMsg>, tx: Sender<Result<Event, String>>) {
+    let mut streams: BTreeMap<String, (PpsdStream, Arc<[f64]>)> = BTreeMap::new();
+    for msg in rx {
+        match msg {
+            PpsdMsg::Reset(channel) => {
+                if let Some((s, _)) = streams.get_mut(&channel) {
+                    s.reset();
+                }
+            }
+            PpsdMsg::Samples {
+                channel,
+                t0_ms,
+                fs,
+                data,
+            } => {
+                let stale = streams
+                    .get(&channel)
+                    .map_or(true, |(s, _)| s.sample_rate() != f64::from(fs));
+                if stale {
+                    let made = response_for(&channel).and_then(|r| {
+                        PpsdStream::new(f64::from(fs), &r, cfg)
+                            .map_err(|e| format!("PPSD channel {channel} at {fs} SPS: {e}"))
+                    });
+                    match made {
+                        Ok(s) => {
+                            let periods: Arc<[f64]> = s.ppsd().period_centers().into();
+                            streams.insert(channel.clone(), (s, periods));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            return;
+                        }
+                    }
+                }
+                let (s, periods) = streams.get_mut(&channel).expect("created above");
+                for (start_ms, psd_db) in s.push_timed(t0_ms, &data) {
+                    let ev = Event::Ppsd {
+                        channel: channel.clone(),
+                        start_ms,
+                        periods_s: Arc::clone(periods),
+                        psd_db,
+                    };
+                    if tx.send(Ok(ev)).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn dsp_loop(
@@ -524,25 +626,72 @@ fn dsp_loop(
 ) -> io::Result<(BTreeMap<String, ContinuityTracker>, Option<RealtimeStatus>)> {
     let mut channels: BTreeMap<String, ChannelState> = BTreeMap::new();
     let mut realtime = RealtimeCheck::default();
-    loop {
-        match rx.pop() {
-            Some(block) => {
-                if cfg.realtime {
-                    if let Some(v) = realtime.observe(&block) {
-                        sink(Event::Realtime(v));
+    let ppsd_on = !cfg.ppsd_channels.is_empty();
+    let deliver = |r: Result<Event, String>, sink: &mut dyn FnMut(Event)| match r {
+        Ok(e) => {
+            sink(e);
+            Ok(())
+        }
+        Err(e) => Err(io::Error::new(io::ErrorKind::InvalidInput, e)),
+    };
+    thread::scope(|s| -> io::Result<()> {
+        let (to_worker, work) = mpsc::channel();
+        let (results, from_worker) = mpsc::channel();
+        if ppsd_on {
+            s.spawn(|| ppsd_worker(&cfg.ppsd, work, results));
+        } else {
+            drop(results);
+        }
+        loop {
+            match rx.pop() {
+                Some(block) => {
+                    if cfg.realtime {
+                        if let Some(v) = realtime.observe(&block) {
+                            sink(Event::Realtime(v));
+                        }
                     }
+                    let verdict = route(&mut channels, cfg, &block, sink)?;
+                    let code = block.channel();
+                    if ppsd_on && cfg.ppsd_channels.iter().any(|c| c == code) {
+                        let restart = matches!(
+                            verdict,
+                            Continuity::First | Continuity::Gap { .. } | Continuity::RateChange
+                        );
+                        if restart {
+                            let _ = to_worker.send(PpsdMsg::Reset(code.to_owned()));
+                        }
+                        // Repeated samples never enter a window; unresolvable
+                        // continuity (above 500 SPS) is treated as contiguous,
+                        // as the trigger path does.
+                        if !matches!(verdict, Continuity::Overlap { .. }) {
+                            let _ = to_worker.send(PpsdMsg::Samples {
+                                channel: code.to_owned(),
+                                t0_ms: block.t0_ms,
+                                fs: block.fs,
+                                data: block.samples().to_vec(),
+                            });
+                        }
+                    }
+                    stats.blocks_processed.fetch_add(1, Ordering::Relaxed);
                 }
-                route(&mut channels, cfg, &block, sink)?;
-                stats.blocks_processed.fetch_add(1, Ordering::Relaxed);
+                None => {
+                    if done.load(Ordering::Acquire) && rx.is_empty() {
+                        break;
+                    }
+                    thread::park_timeout(Duration::from_millis(20));
+                }
             }
-            None => {
-                if done.load(Ordering::Acquire) && rx.is_empty() {
-                    break;
-                }
-                thread::park_timeout(Duration::from_millis(20));
+            while let Ok(r) = from_worker.try_recv() {
+                deliver(r, sink)?;
             }
         }
-    }
+        // Let the worker finish every window already complete, in order.
+        drop(to_worker);
+        for r in from_worker.iter() {
+            deliver(r, sink)?;
+        }
+        Ok(())
+    })?;
     for (code, st) in channels.iter_mut() {
         st.break_segment(code, sink);
     }

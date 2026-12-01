@@ -2,7 +2,10 @@
 //! a real TCP socket into the full reader / ring / DSP pipeline.
 
 use anyshake_spsc_bridge::pipeline::{run_session, Config, Event, RealtimeStatus, Report};
+use anyshake_spsc_bridge::ppsd::{Ppsd, PpsdConfig};
+use anyshake_spsc_bridge::response::Response;
 use anyshake_spsc_bridge::synth::{Arrival, CommandHandling, MockStation, Synth};
+use std::io;
 use std::net::TcpListener;
 
 const FS: u32 = 250;
@@ -221,4 +224,114 @@ fn invalid_setting_ends_the_session_promptly() {
         .recv_timeout(std::time::Duration::from_secs(10))
         .expect("session must end within 10 s");
     assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+}
+
+/// Runs a session with live PPSD on `ppsd` channels (60 s windows).
+fn run_ppsd(mock: MockStation, ppsd: &[&str]) -> io::Result<(Report, Vec<Event>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let server = std::thread::spawn(move || {
+        let _ = mock.serve_one(&listener);
+    });
+    let cfg = Config {
+        addr,
+        ppsd_channels: ppsd.iter().map(|c| (*c).to_owned()).collect(),
+        ppsd: PpsdConfig {
+            ppsd_length_s: 60.0,
+            ..PpsdConfig::default()
+        },
+        ..Config::default()
+    };
+    let mut events = Vec::new();
+    let r = run_session(&cfg, |e| events.push(e));
+    server.join().unwrap();
+    r.map(|report| (report, events))
+}
+
+fn ppsd_windows(events: &[Event], channel: &str) -> Vec<(i64, Vec<f32>)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Ppsd {
+                channel: c,
+                start_ms,
+                psd_db,
+                ..
+            } if c == channel => Some((*start_ms - START_MS, psd_db.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The live PPSD must equal the engine run offline on the very samples the
+/// mock sent, window by window, with the right start times.
+#[test]
+fn live_ppsd_equals_offline_ppsd_on_the_same_samples() {
+    let mock = station(CommandHandling::Observer, vec![], vec![]);
+    let traces: Vec<Vec<i32>> = mock
+        .synths
+        .iter()
+        .map(|s| {
+            let mut s = s.clone();
+            let mut v = vec![0i32; 120 * FS as usize];
+            s.fill(&mut v);
+            v
+        })
+        .collect();
+    let (_, events) = run_ppsd(mock, &["EHZ", "ENZ"]).unwrap();
+    let cfg = PpsdConfig {
+        ppsd_length_s: 60.0,
+        ..PpsdConfig::default()
+    };
+    for (idx, code, resp) in [
+        (0, "EHZ", Response::e_c111g_velocity()),
+        (3, "ENZ", Response::e_c111g_acceleration()),
+    ] {
+        let live = ppsd_windows(&events, code);
+        let starts: Vec<i64> = live.iter().map(|(t, _)| *t).collect();
+        assert_eq!(starts, [0, 30_000, 60_000], "{code}");
+        let mut offline = Ppsd::new(f64::from(FS), &resp, &cfg).unwrap();
+        for (t, psd) in &live {
+            let s0 = (*t as usize) * FS as usize / 1000;
+            let w: Vec<f64> = traces[idx][s0..s0 + offline.window_len()]
+                .iter()
+                .map(|&v| f64::from(v))
+                .collect();
+            assert_eq!(psd, &offline.process_window(&w), "{code} window at {t} ms");
+        }
+    }
+    // Channels without PPSD produce none.
+    assert!(ppsd_windows(&events, "EHE").is_empty());
+}
+
+/// A window never spans a gap: the stream restarts after it.
+#[test]
+fn live_ppsd_windows_never_span_a_gap() {
+    // Packet 300 (30.0 s) missing on all channels; packet 500's EHZ line
+    // corrupted, so EHZ also has a gap at 50.0 s.
+    let (_, events) = run_ppsd(
+        station(CommandHandling::Observer, vec![300], vec![500]),
+        &["EHZ", "EHE"],
+    )
+    .unwrap();
+    let starts = |c| -> Vec<i64> { ppsd_windows(&events, c).iter().map(|(t, _)| *t).collect() };
+    assert_eq!(
+        starts("EHE"),
+        [30_100],
+        "one 60 s window fits in 30.1-120 s"
+    );
+    assert_eq!(
+        starts("EHZ"),
+        [50_100],
+        "one 60 s window fits in 50.1-120 s"
+    );
+}
+
+#[test]
+fn ppsd_on_a_channel_without_a_known_response_ends_the_session() {
+    let mut mock = station(CommandHandling::Observer, vec![], vec![]);
+    mock.channels[0] = "EXZ";
+    let err = run_ppsd(mock, &["EXZ"]).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("instrument code"), "{err}");
 }

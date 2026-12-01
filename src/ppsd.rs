@@ -253,9 +253,15 @@ impl Ppsd {
 #[derive(Debug, Clone)]
 pub struct PpsdStream {
     ppsd: Ppsd,
+    fs: f64,
     step: usize,
-    buf: Vec<i32>,
-    window: Box<[f64]>,
+    /// The current partial window, already as `f64` so a full window is
+    /// passed to the engine without a copy: 8 bytes per sample.
+    buf: Vec<f64>,
+    /// Time of the first sample since the last reset, Unix ms.
+    anchor_ms: Option<i64>,
+    /// Samples dropped from the front since the last reset.
+    consumed: u64,
 }
 
 impl PpsdStream {
@@ -268,28 +274,44 @@ impl PpsdStream {
         }
         let len = ppsd.window_len();
         Ok(Self {
+            fs,
             step: step_f.round() as usize,
             buf: Vec::with_capacity(len),
-            window: vec![0.0; len].into(),
+            anchor_ms: None,
+            consumed: 0,
             ppsd,
         })
     }
 
     /// Appends samples; returns the smoothed PSD of every window completed.
     pub fn push(&mut self, samples: &[i32]) -> Vec<Vec<f32>> {
+        self.push_timed(0, samples)
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect()
+    }
+
+    /// Like [`PpsdStream::push`], with `t0_ms` the time of `samples[0]`;
+    /// returns each completed window with its start time, Unix ms. Only the
+    /// first block after a reset sets the time base: the caller guarantees
+    /// contiguity and calls [`PpsdStream::reset`] at a gap.
+    pub fn push_timed(&mut self, t0_ms: i64, samples: &[i32]) -> Vec<(i64, Vec<f32>)> {
+        if samples.is_empty() {
+            return Vec::new();
+        }
+        let anchor = *self.anchor_ms.get_or_insert(t0_ms);
         let len = self.ppsd.window_len();
         let mut done = Vec::new();
         let mut rest = samples;
         while !rest.is_empty() {
             let take = (len - self.buf.len()).min(rest.len());
-            self.buf.extend_from_slice(&rest[..take]);
+            self.buf.extend(rest[..take].iter().map(|&v| f64::from(v)));
             rest = &rest[take..];
             if self.buf.len() == len {
-                for (w, &v) in self.window.iter_mut().zip(&self.buf) {
-                    *w = f64::from(v);
-                }
-                done.push(self.ppsd.process_window(&self.window));
+                let start = anchor + (self.consumed as f64 * 1000.0 / self.fs).round() as i64;
+                done.push((start, self.ppsd.process_window(&self.buf)));
                 self.buf.drain(..self.step);
+                self.consumed += self.step as u64;
             }
         }
         done
@@ -298,6 +320,13 @@ impl PpsdStream {
     /// Discards the partial window, e.g. at a gap.
     pub fn reset(&mut self) {
         self.buf.clear();
+        self.anchor_ms = None;
+        self.consumed = 0;
+    }
+
+    /// Sample rate this stream was built for.
+    pub fn sample_rate(&self) -> f64 {
+        self.fs
     }
 
     /// The underlying engine (histogram, bins).
@@ -335,6 +364,33 @@ mod tests {
         assert_eq!(s.push(&x[..5_999]).len(), 0, "a gap restarts the window");
         assert_eq!(s.push(&x[..1]).len(), 1);
         assert_eq!(s.ppsd().windows(), 6);
+    }
+
+    #[test]
+    fn window_start_times_follow_the_samples_across_a_reset() {
+        let cfg = PpsdConfig {
+            ppsd_length_s: 60.0,
+            ..PpsdConfig::default()
+        };
+        let mut s = PpsdStream::new(250.0, &Response::e_c111g_velocity(), &cfg).unwrap();
+        let x: Vec<i32> = (0..25).map(|i| (i * 37) % 11 - 5).collect();
+        let mut starts = Vec::new();
+        // 100 s in 100 ms blocks from t = 1000 ms: windows at 0, 30 s.
+        for k in 0..1000i64 {
+            starts.extend(s.push_timed(1000 + 100 * k, &x).into_iter().map(|(t, _)| t));
+        }
+        assert_eq!(starts, [1000, 31_000]);
+        // After a reset the next block sets a new time base.
+        s.reset();
+        starts.clear();
+        for k in 0..600i64 {
+            starts.extend(
+                s.push_timed(500_000 + 100 * k, &x)
+                    .into_iter()
+                    .map(|(t, _)| t),
+            );
+        }
+        assert_eq!(starts, [500_000]);
     }
 
     #[test]

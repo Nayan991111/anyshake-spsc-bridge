@@ -4,7 +4,10 @@
 //! Runs until killed; reconnects with capped exponential backoff whenever
 //! Observer restarts or the link drops.
 
+use anyshake_spsc_bridge::noise_models::{nhnm_db, nlnm_db};
 use anyshake_spsc_bridge::pipeline::{run_session, Config, Event, RealtimeStatus};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -20,13 +23,23 @@ Usage: anyshake-spsc-bridge [options]
   --highpass HZ        causal Butterworth corner    [0.5]
   --mains HZ|off       mains notch fundamental      [50]
   --no-realtime        use Observer's 1 s events instead of per-packet
+  --ppsd LIST          channels with a live PPSD, e.g. EHZ,EHN,EHE [none]
+  --ppsd-length SEC    PPSD window, 50% overlap          [3600]
+  --ppsd-out DIR       append each window to DIR/ppsd_<channel>.csv
   --once               exit after the first session instead of reconnecting
   -h, --help           show this help
 ";
 
-fn parse_args() -> Result<(Config, bool), String> {
+struct Opts {
+    cfg: Config,
+    once: bool,
+    ppsd_out: Option<PathBuf>,
+}
+
+fn parse_args() -> Result<Opts, String> {
     let mut cfg = Config::default();
     let mut once = false;
+    let mut ppsd_out = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
@@ -56,12 +69,81 @@ fn parse_args() -> Result<(Config, bool), String> {
                 };
             }
             "--no-realtime" => cfg.realtime = false,
+            "--ppsd" => {
+                cfg.ppsd_channels = value("--ppsd")?
+                    .split(',')
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            }
+            "--ppsd-length" => {
+                cfg.ppsd.ppsd_length_s = num("--ppsd-length", value("--ppsd-length")?)?
+            }
+            "--ppsd-out" => ppsd_out = Some(PathBuf::from(value("--ppsd-out")?)),
             "--once" => once = true,
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown option '{other}'")),
         }
     }
-    Ok((cfg, once))
+    if ppsd_out.is_some() && cfg.ppsd_channels.is_empty() {
+        return Err("--ppsd-out needs --ppsd".into());
+    }
+    Ok(Opts {
+        cfg,
+        once,
+        ppsd_out,
+    })
+}
+
+/// Compares one PPSD window with Peterson's models where both the E-C111G
+/// passband (0.5 to 27 Hz) and the models (periods from 0.1 s) are
+/// defined: periods 0.1 s to 2 s, i.e. 0.5 to 10 Hz.
+fn ppsd_summary(periods: &[f64], psd: &[f32]) -> (usize, usize, usize) {
+    let (mut n, mut below, mut above) = (0, 0, 0);
+    for (&t, &db) in periods.iter().zip(psd) {
+        if !(0.1..=2.0).contains(&t) {
+            continue;
+        }
+        let (Some(lo), Some(hi)) = (nlnm_db(t), nhnm_db(t)) else {
+            continue;
+        };
+        n += 1;
+        below += usize::from(f64::from(db) < lo);
+        above += usize::from(f64::from(db) > hi);
+    }
+    (n, below, above)
+}
+
+/// Appends one window to `dir/ppsd_<channel>.csv`, writing the header of
+/// periods first if the file is new.
+fn append_ppsd(
+    dir: &Path,
+    channel: &str,
+    start_ms: i64,
+    periods: &[f64],
+    psd: &[f32],
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(format!("ppsd_{channel}.csv"));
+    let new = !path.exists();
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
+    let mut line = String::new();
+    if new {
+        line.push_str("start_utc,start_ms");
+        for t in periods {
+            line.push_str(&format!(",{t:.6}"));
+        }
+        line.push('\n');
+    }
+    line.push_str(&format!("{},{start_ms}", utc(start_ms as f64)));
+    for v in psd {
+        line.push_str(&format!(",{v:.2}"));
+    }
+    line.push('\n');
+    f.write_all(line.as_bytes())
 }
 
 fn utc(ms: f64) -> String {
@@ -86,7 +168,7 @@ fn utc(ms: f64) -> String {
     )
 }
 
-fn log(event: &Event) {
+fn log(event: &Event, ppsd_out: Option<&Path>) {
     match event {
         Event::TriggerOn { channel, at_ms, censored } => println!(
             "trigger_on  chan={channel} onset={} censored={}",
@@ -109,6 +191,18 @@ fn log(event: &Event) {
         Event::Realtime(RealtimeStatus::Confirmed { samples_per_packet }) => {
             println!("realtime    status=confirmed samples_per_packet={samples_per_packet}")
         }
+        Event::Ppsd { channel, start_ms, periods_s, psd_db } => {
+            let (n, below, above) = ppsd_summary(periods_s, psd_db);
+            println!(
+                "ppsd        chan={channel} start={} bins_0.5_10hz={n} below_nlnm={below} above_nhnm={above}",
+                utc(*start_ms as f64)
+            );
+            if let Some(dir) = ppsd_out {
+                if let Err(e) = append_ppsd(dir, channel, *start_ms, periods_s, psd_db) {
+                    eprintln!("ppsd_write_err chan={channel} error=\"{e}\"");
+                }
+            }
+        }
         Event::Realtime(RealtimeStatus::Unconfirmed) => println!(
             "realtime    status=unconfirmed reason=\"only 1 s packets: request ignored, or device packet interval is 1000 ms\""
         ),
@@ -123,7 +217,11 @@ fn now_ms() -> f64 {
 }
 
 fn main() -> ExitCode {
-    let (cfg, once) = match parse_args() {
+    let Opts {
+        cfg,
+        once,
+        ppsd_out,
+    } = match parse_args() {
         Ok(v) => v,
         Err(msg) => {
             if msg.is_empty() {
@@ -137,7 +235,7 @@ fn main() -> ExitCode {
     let mut backoff = Duration::from_secs(1);
     loop {
         println!("connect     addr={} at={}", cfg.addr, utc(now_ms()));
-        match run_session(&cfg, |e| log(&e)) {
+        match run_session(&cfg, |e| log(&e, ppsd_out.as_deref())) {
             Ok(r) => {
                 backoff = Duration::from_secs(1);
                 println!(
