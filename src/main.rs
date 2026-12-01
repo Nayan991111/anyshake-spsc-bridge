@@ -88,12 +88,17 @@ fn utc(ms: f64) -> String {
 
 fn log(event: &Event) {
     match event {
-        Event::TriggerOn { channel, at_ms } => println!("trigger_on  chan={channel} onset={}", utc(*at_ms)),
-        Event::TriggerOff { channel, on_ms, off_ms, peak_ratio } => println!(
-            "trigger_off chan={channel} onset={} end={} duration_s={:.2} peak_ratio={peak_ratio:.2}",
+        Event::TriggerOn { channel, at_ms, censored } => println!(
+            "trigger_on  chan={channel} onset={} censored={}",
+            utc(*at_ms),
+            u8::from(*censored)
+        ),
+        Event::TriggerOff { channel, on_ms, off_ms, peak_ratio, censored } => println!(
+            "trigger_off chan={channel} onset={} end={} duration_s={:.2} peak_ratio={peak_ratio:.2} censored={}",
             utc(*on_ms),
             utc(*off_ms),
-            (off_ms - on_ms) / 1000.0
+            (off_ms - on_ms) / 1000.0,
+            u8::from(*censored)
         ),
         Event::Gap { channel, at_ms, samples } => {
             println!("gap         chan={channel} resumed={} missing_samples={samples}", utc(*at_ms as f64))

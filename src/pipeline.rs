@@ -124,6 +124,11 @@ pub enum Event {
         channel: String,
         /// Onset time, Unix ms.
         at_ms: f64,
+        /// The ratio was already above the on threshold at the first sample
+        /// where it exists (end of warm-up after a connect, gap or rate
+        /// change): the event began earlier, so `at_ms` is only an upper
+        /// bound on the true onset.
+        censored: bool,
     },
     /// Trigger closed.
     TriggerOff {
@@ -135,6 +140,8 @@ pub enum Event {
         off_ms: f64,
         /// Largest STA/LTA ratio while open.
         peak_ratio: f64,
+        /// The onset was censored, see [`Event::TriggerOn`].
+        censored: bool,
     },
     /// Samples missing before a packet.
     Gap {
@@ -273,7 +280,17 @@ struct ChannelState {
     continuity: ContinuityTracker,
     index: u64,
     segment_base: (u64, i64),
-    open: Option<(f64, f64)>, // (onset ms, peak ratio)
+    /// Index of the first sample with a ratio in the current segment.
+    first_ratio: Option<u64>,
+    open: Option<Open>,
+}
+
+/// An open trigger.
+#[derive(Clone, Copy)]
+struct Open {
+    on_ms: f64,
+    peak: f64,
+    censored: bool,
 }
 
 impl ChannelState {
@@ -304,6 +321,7 @@ impl ChannelState {
             continuity: ContinuityTracker::default(),
             index: 0,
             segment_base: (0, 0),
+            first_ratio: None,
             open: None,
         })
     }
@@ -314,17 +332,18 @@ impl ChannelState {
         let (base, fs) = (self.segment_base, self.fs);
         if let Some((sta, hyst)) = self.detector.as_mut() {
             if let Some(t) = hyst.finish() {
-                let (on_ms, peak) = self.open.take().unwrap_or((0.0, 0.0));
-                let off_ms = index_to_ms(base, fs, t.off);
+                let o = self.open.take().expect("hysteresis open implies Open");
                 sink(Event::TriggerOff {
                     channel: code.into(),
-                    on_ms,
-                    off_ms,
-                    peak_ratio: peak,
+                    on_ms: o.on_ms,
+                    off_ms: index_to_ms(base, fs, t.off),
+                    peak_ratio: o.peak,
+                    censored: o.censored,
                 });
             }
             sta.reset();
         }
+        self.first_ratio = None;
         if let Some(c) = self.conditioner.as_mut() {
             c.reset();
         }
@@ -372,27 +391,36 @@ impl ChannelState {
             self.index += 1;
             let y = cond.process(f64::from(raw));
             let ratio = sta.update(y);
-            if let (Some(r), Some((_, peak))) = (ratio, self.open.as_mut()) {
-                *peak = peak.max(r);
+            if ratio.is_some() && self.first_ratio.is_none() {
+                self.first_ratio = Some(i);
+            }
+            if let (Some(r), Some(o)) = (ratio, self.open.as_mut()) {
+                o.peak = o.peak.max(r);
             }
             match hyst.update(i, ratio) {
                 None => {}
                 Some(Transition::On(on)) => {
                     let at_ms = index_to_ms(self.segment_base, self.fs, on);
-                    self.open = Some((at_ms, ratio.unwrap_or(0.0)));
+                    let censored = Some(on) == self.first_ratio;
+                    self.open = Some(Open {
+                        on_ms: at_ms,
+                        peak: ratio.unwrap_or(0.0),
+                        censored,
+                    });
                     sink(Event::TriggerOn {
                         channel: code.into(),
                         at_ms,
+                        censored,
                     });
                 }
                 Some(Transition::Off(t)) => {
-                    let (on_ms, peak) = self.open.take().unwrap_or((0.0, 0.0));
-                    let off_ms = index_to_ms(self.segment_base, self.fs, t.off);
+                    let o = self.open.take().expect("hysteresis open implies Open");
                     sink(Event::TriggerOff {
                         channel: code.into(),
-                        on_ms,
-                        off_ms,
-                        peak_ratio: peak,
+                        on_ms: o.on_ms,
+                        off_ms: index_to_ms(self.segment_base, self.fs, t.off),
+                        peak_ratio: o.peak,
+                        censored: o.censored,
                     });
                 }
             }
@@ -666,6 +694,58 @@ mod tests {
         let c = &channels["EHZ"].continuity;
         assert_eq!((c.packets, c.samples), (165, 155 * 25 + 10 * 10));
         assert_eq!(channels["EHZ"].fs, 100);
+    }
+
+    /// An event already under way when the LTA fills must be flagged:
+    /// its reported onset is the end of warm-up, not the event start.
+    #[test]
+    fn onset_at_end_of_warm_up_is_censored_and_later_ones_are_not() {
+        let cfg = Config {
+            mains_hz: None,
+            ..Config::default()
+        };
+        let mut channels = BTreeMap::new();
+        let mut events = Vec::new();
+        let mut sink = |e: Event| events.push(e);
+        let mut t = 0i64;
+        let mut send =
+            |chs: &mut BTreeMap<String, ChannelState>, amp: i32, sink: &mut dyn FnMut(Event)| {
+                let mut b = block("EHZ", 250, 25);
+                for (i, v) in b.data[..25].iter_mut().enumerate() {
+                    *v = if i % 2 == 0 { amp } else { -amp };
+                }
+                b.t0_ms = t;
+                t += 100;
+                route(chs, &cfg, &b, sink).unwrap();
+            };
+        // Quiet for 9.5 s, loud across the end of warm-up (10 s), quiet,
+        // then a second loud burst at 40 s.
+        for k in 0..600 {
+            let loud = (95..140).contains(&k) || (400..420).contains(&k);
+            send(&mut channels, if loud { 20_000 } else { 10 }, &mut sink);
+        }
+        let ons: Vec<(f64, bool)> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::TriggerOn {
+                    at_ms, censored, ..
+                } => Some((*at_ms, *censored)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ons.len(), 2, "{events:?}");
+        assert!(ons[0].1, "first onset sits at the end of warm-up");
+        assert!((ons[0].0 - 9996.0).abs() < 1.0, "{ons:?}");
+        assert!(!ons[1].1);
+        assert!(ons[1].0 >= 40_000.0 && ons[1].0 < 40_200.0, "{ons:?}");
+        let offs: Vec<bool> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::TriggerOff { censored, .. } => Some(*censored),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(offs, vec![true, false]);
     }
 
     #[test]

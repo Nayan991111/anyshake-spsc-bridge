@@ -55,9 +55,11 @@ fn run(mock: MockStation, realtime: bool) -> (Report, Vec<Event>, bool) {
 
 fn onset_s(e: &Event) -> Option<f64> {
     match e {
-        Event::TriggerOn { channel, at_ms } if channel == "EHZ" => {
-            Some((at_ms - START_MS as f64) / 1000.0)
-        }
+        Event::TriggerOn {
+            channel,
+            at_ms,
+            censored: false,
+        } if channel == "EHZ" => Some((at_ms - START_MS as f64) / 1000.0),
         _ => None,
     }
 }
@@ -174,9 +176,23 @@ fn gaps_and_corruption_are_counted_exactly() {
         })
         .collect();
     assert_eq!(gaps, [(301 * 100, 25), (501 * 100, 25)]);
-    // The event at 60 s lies after both gaps and is still detected once the
-    // detector has re-warmed (10 s LTA).
-    assert_eq!(events.iter().filter_map(onset_s).count(), 1);
+    // The second gap restarts the 10 s warm-up at 50.1 s, so the event at
+    // 60 s is already under way when the first ratio exists (60.096 s). It
+    // is detected, and flagged as censored: its onset is only an upper bound.
+    assert_eq!(events.iter().filter_map(onset_s).count(), 0);
+    let censored: Vec<f64> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::TriggerOn {
+                channel,
+                at_ms,
+                censored: true,
+            } if channel == "EHZ" => Some((at_ms - START_MS as f64) / 1000.0),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(censored.len(), 1, "{events:?}");
+    assert!((censored[0] - 60.096).abs() < 0.002, "{censored:?}");
 }
 
 /// A setting that is invalid for the stream's rate (a high-pass corner above
