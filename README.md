@@ -1,23 +1,23 @@
 # ⚡ anyshake-spsc-bridge
 
-### **Non-Intrusive Rust/ARM64 Companion for AnyShake Observer: Lock-Free SPSC Ingestion, Streaming PPSD (NLNM/NHNM), Nakamura HVSR & 6-Channel Polarization Analysis across the 0.5-27 Hz Passband**
+### **Non-Intrusive Rust Companion for AnyShake Observer: Lock-Free SPSC Ingestion, Verified STA/LTA Triggering and an ObsPy-Equivalent PPSD Engine (NLNM/NHNM) for the 0.5-27 Hz Passband; HVSR, Polarization and WAL Planned**
 
 ![Platform](https://img.shields.io/badge/PLATFORM-ARM64_LINUX_%7C_APPLE_SILICON-black?style=for-the-badge&logo=linux)
 ![Rust](https://img.shields.io/badge/RUST-1.75%2B-orange?style=for-the-badge&logo=rust)
 ![Passband](https://img.shields.io/badge/PASSBAND-0.5--27_Hz_%7C_6--CH-008080?style=for-the-badge)
-![STA/LTA](https://img.shields.io/badge/STA%2FLTA-O%281%29_PER_SAMPLE_%7C_NO_HEAP-brightgreen?style=for-the-badge)
-![Status](https://img.shields.io/badge/STATUS-v0.4_INGESTION%2C_TRIGGER%2C_PPSD_%2B_DEVICE_SIMULATOR_VERIFIED_%7C_AWAITING_HARDWARE-orange?style=for-the-badge)
+![STA/LTA](https://img.shields.io/badge/STA%2FLTA-O%281%29_PER_SAMPLE_%7C_NO_PER--SAMPLE_ALLOCATION-brightgreen?style=for-the-badge)
+![Status](https://img.shields.io/badge/STATUS-v0.5_VERIFIED_ON_THE_OFFICIAL_OBSERVER_RELEASE_%7C_AWAITING_HARDWARE-orange?style=for-the-badge)
 ![License](https://img.shields.io/badge/LICENSE-MIT-blue?style=for-the-badge)
 [![CI](https://github.com/Nayan991111/anyshake-spsc-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/Nayan991111/anyshake-spsc-bridge/actions/workflows/ci.yml)
 
-> **Deployment Status:** `v0.4: Forwarder ingestion, continuity audit, trigger path and PPSD engine, each verified against AnyShake Observer, SciPy or ObsPy; Explorer serial-protocol simulator verified against the Explorer firmware and Observer's own reader`. *AnyShake Explorer (E-C111G) evaluation unit shipped; Phase 1 station commissioning and the 10-day baseline evaluation agreed with the AnyShake Team follow on arrival.*
+> **Deployment Status:** `v0.5: Forwarder ingestion, continuity audit, trigger path and PPSD engine, each verified against AnyShake Observer, SciPy or ObsPy; the official Observer v4.12.0 release runs unmodified on a firmware-exact Explorer simulator, sample-exact on Linux and Apple silicon`. *AnyShake Explorer (E-C111G) evaluation unit shipped; Phase 1 station commissioning and the 10-day baseline evaluation agreed with the AnyShake Team follow on arrival.*
 
-`anyshake-spsc-bridge` is an optional, **downstream companion daemon** written in **Rust** for the [**AnyShake Project**](https://anyshake.org/) by SensePlex Limited. It attaches to **AnyShake Observer's TCP Forwarder Service** on `127.0.0.1` and **does not modify, replace or duplicate** any Observer service (SeedLink, Archiver, MiniSEED, QuakeSense, TCP Forwarder, Nexus). Observer remains the core station server; this crate adds four capabilities on top of it:
+`anyshake-spsc-bridge` is an optional, **downstream companion daemon** written in **Rust** for the [**AnyShake Project**](https://anyshake.org/) by SensePlex Limited. It attaches to **AnyShake Observer's TCP Forwarder Service** on `127.0.0.1` and **does not modify, replace or duplicate** any Observer service (SeedLink, Archiver, MiniSEED, QuakeSense, TCP Forwarder, Nexus). Observer remains the core station server. This crate is built to add four capabilities on top of it; the status table below says exactly which exist today:
 
-1. **Streaming site-quality certification:** McNamara & Buland PPSD benchmarked against Peterson's NLNM/NHNM, and Nakamura HVSR, computed live instead of through offline MiniSEED export and ObsPy scripts.
-2. **6-channel polarization gating** of STA/LTA candidates, to suppress urban and structural false triggers.
-3. **Zero-drop WAN-outage resilience** through an `mmap` circular write-ahead log (WAL) that replays missed windows with their original GNSS timestamps.
-4. **Low edge footprint**, so spectral and polarization analytics can run on a low-power ARM64 SBC alongside Observer.
+1. **Streaming site-quality certification:** McNamara & Buland PPSD against Peterson's NLNM/NHNM, and Nakamura HVSR, computed live instead of through offline MiniSEED export and ObsPy scripts. *The PPSD engine exists and is bit-identical to ObsPy; its live daemon wiring and HVSR are pending.*
+2. **6-channel polarization gating** of STA/LTA candidates, to suppress urban and structural false triggers. *Planned (Phase 2).*
+3. **WAN-outage resilience** through an `mmap` circular write-ahead log (WAL) that replays missed windows with their original GNSS timestamps (target: zero frames lost). *Planned (Phase 2).*
+4. **Low edge footprint**, so spectral and polarization analytics can run on a low-power ARM64 SBC alongside Observer. *Measured on an Apple M4; the station host is measured in Phase 1.*
 
 ---
 
@@ -25,7 +25,7 @@
 
 ```mermaid
 flowchart LR
-    A["AnyShake Explorer<br/>E-C111G<br/>3-ch geophone + 3-ch MEMS accel<br/>0.5-27 Hz nominal · GNSS ±1 ms"] -->|"RS-232 / RS-485"| B["AnyShake Observer<br/>core station server<br/>(unmodified)"]
+    A["AnyShake Explorer<br/>E-C111G<br/>3-ch geophone + 3-ch MEMS accel<br/>0.5-27 Hz nominal · GNSS time"] -->|"RS-232 / RS-485"| B["AnyShake Observer<br/>core station server<br/>(unmodified)"]
     B -->|"SeedLink · web dashboard"| P["Public live feed<br/>anyshake.org station listing"]
     B -->|"TCP Forwarder · :30000"| C["Reader thread<br/>line framing · XOR checksum"]
     C -->|"push (never blocks)"| D{{"SPSC ring, 256 blocks<br/>128 B padded cursors"}}
@@ -58,7 +58,7 @@ flowchart LR
 | Per-channel continuity audit in exact integer `ms × fs` units (gap / overlap / completeness) | ✅ Implemented | 1 | `src/continuity.rs` |
 | Causal Butterworth (bilinear, prewarped SOS) and `iirnotch`-equivalent mains notches | ✅ Implemented | 1 | `src/filter.rs` |
 | Classic STA/LTA (compensated O(1) sums, no start-up ratio), recursive STA/LTA (Withers et al. 1998), on/off hysteresis | ✅ Implemented | 1 | `src/trigger.rs` |
-| Two-thread station pipeline with reconnect and capped backoff; GNSS timestamps preserved, never re-stamped; onsets flagged `censored` when the event was already under way at the end of warm-up (after a connect, gap or rate change), since such an onset is only an upper bound | ✅ Implemented | 1 | `src/pipeline.rs`, `src/main.rs` |
+| Two-thread station pipeline with reconnect and capped backoff; GNSS timestamps preserved, never re-stamped; an onset is flagged `censored` when the ratio already exceeds the on threshold at the first sample where a ratio exists (after a connect, gap or rate change), because the event then certainly began earlier. Onsets shortly after warm-up are not flagged and can also be late | ✅ Implemented | 1 | `src/pipeline.rs`, `src/main.rs` |
 | Realtime-mode verdict from packet sizes: confirmed on the first sub-second packet, reported unconfirmed (never "failed") after 3 one-second packets, because a 1000 ms device packet interval is indistinguishable from the normal bus | ✅ Implemented | 1 | `src/pipeline.rs` |
 | Mock Observer: 1 s normal-bus events by default, device-sized packets only after the exact single-read `AT+REALTIME=1\r\n` that Observer `1b42816` accepts ([anyshake/observer#45](https://github.com/anyshake/observer/issues/45)); deterministic synthetic seismograms | ✅ Implemented | 1 | `src/synth.rs`, `examples/mock_observer.rs` |
 | Explorer serial protocol v3: encoder byte-identical to the firmware, decoder and frame reader equivalent to Observer's (one-interval delimiter delay, 17-byte minimum, XOR, exact length), firmware variable slots including measured packet delay and GNSS status | ✅ Implemented | 1 | `src/explorer.rs` |
@@ -104,7 +104,7 @@ On the station host, point it at Observer's Forwarder (enabled by default on `lo
 | STA/LTA matches ObsPy | `classic_sta_lta`, `recursive_sta_lta`, `trigger_onset` on a 12 000-sample synthetic trace generated bit-identically in Rust and Python | Characteristic functions **identical**; picks identical |
 | No start-up false trigger | Constant input for one LTA window | No ratio before the LTA window fills (v0.1 returned 10.0 on sample 1) |
 | No long-run drift | 21.6 M samples (24 h at 250 SPS) alternating 10⁶ / 10⁻³ amplitude | Ratio exact to 10⁻⁹; with uncompensated sums it collapses to 0 |
-| End-to-end over real TCP | Mock Observer, 6 ch × 250 SPS, 120 s, event at 60 s; then with one missing packet and one corrupted line | One trigger at 60.0-60.25 s; gaps counted to the exact sample; 1 checksum error; 0 ring overflows |
+| End-to-end over real TCP | Mock Observer, 6 ch × 250 SPS, 120 s, event at 60 s; then with one missing packet and one corrupted line | One trigger at 60.0-60.25 s; gaps counted to the exact sample; 1 checksum error; 0 ring overflows. With the gap at 50.1 s the re-warmed LTA first exists at 60.096 s, after the event began, so that detection is reported `censored` |
 | Realtime switch is verified, not assumed | Mock that obeys the command, mock that ignores it, and no request; plus a 1 s event arriving before the switch | Confirmed (25 samples/packet), Unconfirmed, no verdict; the pre-switch 1 s event never yields a false verdict |
 | Mock matches Observer's command handling | The four byte patterns from anyshake/observer#45 sent over real TCP | Switches only on a single CRLF write, exactly as Observer does |
 | PPSD matches ObsPy | ObsPy `PPSD` on two 900 s E-C111G channels (EHZ velocity, ENZ acceleration), 100 SPS, 600 s windows; traces generated bit-identically in Rust and Python | Smoothed PSD **bit-identical** (388 of 388 float32 values, 0 ulp); histogram identical; Welch PSD within 1.2×10⁻¹⁴ of `matplotlib.mlab.psd` |
@@ -112,11 +112,12 @@ On the station host, point it at Observer's Forwarder (enabled by default on `lo
 | Noise models match ObsPy | Peterson NLNM / NHNM tables vs ObsPy `get_nlnm` / `get_nhnm`, 101 points each | Within 4.1×10⁻⁴ dB (ObsPy stores rounded periods and values) |
 | Failures stop, never stall | A setting invalid for the stream's rate (high-pass corner above Nyquist) on an endless real-time stream; a sample-rate change while a trigger is open | Session ends with the error and the daemon exits with status 2 (before the fix it ran silently forever); the open trigger is closed and continuity totals carry across the change. Both tests fail on the previous code |
 | Explorer encoder matches the firmware | 42 frames from the firmware's own `send_data_packet()` (`packet.c` @ `dde90ce`) compiled for the host: 3 sensor modes, GNSS and NTP, 50/100/250 SPS, 100/200 ms, all 10 variable slots, negative delay, HDOP rounding and saturation; harness clean under AddressSanitizer and UBSan | All 42 re-encoded **byte for byte**; all decode back to their inputs |
-| The official Observer release runs on the simulator | Observer v4.12.0 (`1b42816`) release binary, SHA-256 equal to the published digest, unmodified, reading `explorer_sim` over TCP | Forwarder realtime (120 s): 180 150 samples; 1 s mode (30 s): 45 000; SeedLink (90 s): 135 780; all **0 mismatches**, no gaps |
-| SeedLink decoder is independent of the checker | The 1 086 records received in one run, decoded by `seedlink_check` and by ObsPy 1.5.2 | Both decode 90 144 samples, both match the signal exactly |
+| The official Observer release runs on the simulator | Observer v4.12.0 (`1b42816`) release binary, SHA-256 equal to the published digest, unmodified, reading `explorer_sim` over TCP | Forwarder realtime (120 s): 180 150 samples; 1 s mode (30 s): 45 000; SeedLink (90 s): 135 780; all **0 mismatches**, no gaps or overlaps (both checkers fail on either) |
+| SeedLink decoder is independent of the checker | 60 records captured from Observer v4.12.0 and committed (`tests/data/seedlink_observer_v4.12.0.bin`), decoded by `seedlink_check` and by ObsPy 1.5.2 (`tools/seedlink_reference.py`) | Channel, start time, rate, count and FNV-1a of every record identical; every sample equals the signal. A one-off run of 1 086 records agreed the same way |
+| The test signal is the same on every platform | 144 cases (3 seeds, 2 rates, 6 channels, 4 start indices including event starts and negative indices) from an independent Python implementation (`tools/test_signal.py`), recomputed in Rust on x86-64 Linux, AArch64 Linux and Apple silicon in CI | 589 824 samples identical; changing one sine-polynomial coefficient from 1/110 to 1/111 fails the test |
 | Daemon trigger timing through Observer | Scripted 5 Hz events starting on each UTC minute (0.5 s rise); daemon on EHZ/EHE/EHN | Onsets 200 to 228 ms after every event start, identical minute to minute, no false triggers; an event under way at the end of warm-up is reported `censored=1` |
 | Observer's own reader accepts the simulator | Observer's TCP `ReadUntil`, frame-delimiter callback and v3 decoding methods (`1b42816`), extracted unmodified, reading `explorer_sim` live: 300 frames GNSS; 300 frames with every 7th dropped and every 11th corrupted; 200 frames NTP geophone-only at 100 SPS | 44 850, 40 800 and 5 970 samples, **0 mismatches**; only the stream's first frame and the deliberately corrupted ones rejected; device id, GNSS status and packet delay decoded |
-| Tests are not vacuous | Mutations: wrong Butterworth Q, warm-up gate removed, compensation removed, realtime grace shortened to 1 packet; one-sided doubling removed, 10% taper, inverted velocity-to-acceleration, no detrend, power instead of dB averaging; checksum over the header, big-endian samples, HDOP truncated, satellites unsaturated, GNSS status zeroed, negative delay wrapped | Each mutation fails the suite |
+| Tests are not vacuous | Mutations: wrong Butterworth Q, warm-up gate removed, compensation removed, realtime grace shortened to 1 packet; one-sided doubling removed, 10% taper, inverted velocity-to-acceleration, no detrend, power instead of dB averaging; checksum over the header, big-endian samples, HDOP truncated, satellites unsaturated, GNSS status zeroed, negative delay wrapped; DSP failure no longer shutting the socket; rate change without closing the trigger; one sine coefficient perturbed | Each mutation fails the suite |
 
 Reference data are regenerated with `python3 tools/gen_reference.py > tests/data/reference.txt` (NumPy, SciPy, ObsPy); CI needs no Python. Firmware frames are regenerated with `tools/fw_golden/gen.sh <explorer checkout>`, and `tools/observer_v3/run.sh <observer checkout>` repeats the live Observer-reader check; the CI `conformance` job runs both against pinned upstream commits. No upstream code is stored in this repository: both tools compile it from a checkout. The CI `observer-release` job runs `tools/observer_e2e/run.sh` with the official release on Linux x86-64 and Apple silicon.
 
@@ -131,7 +132,7 @@ This follows McNamara & Buland (2004):
 * **Segmentation:** 1-hour windows with 50% overlap. Each window is split into segments of `nfft = prev_pow_2(N / 4)` samples with 75% overlap, as ObsPy does. At 250 SPS that is 24 segments of 131 072 samples (8.7 min); McNamara & Buland's 13 segments of 15 min are not reproduced exactly because of the power-of-two truncation.
 * **Per segment:** linear detrend, 10% cosine taper, FFT; segments averaged; then division by the instrument's power response re-expressed for acceleration input, giving dB re 1 (m/s²)²/Hz.
 * **Smoothing and binning:** arithmetic mean of the **dB values** over full-octave period bins at ⅛-octave steps (ObsPy's convention), stored as float32, then 1 dB histogram bins from -200 to -50 dB.
-* **Reference:** results are benchmarked against Peterson's (1993) NLNM/NHNM, with day/night and calm/windy baselines compared.
+* **Reference:** results are compared with Peterson's (1993) NLNM/NHNM; day/night and calm/windy baselines are compared in the Phase 1 report.
 * **No high-pass filter is applied before the PPSD.** A 0.5 Hz high-pass would bias power at the lower band edge, which is exactly the band being certified. Thermal drift below 0.05 Hz falls outside the reported band and is handled by detrending and tapering.
 
 ### 2. Horizontal-to-Vertical Spectral Ratio (HVSR)
@@ -185,7 +186,7 @@ The sums are Neumaier-compensated, so adding and removing tens of millions of te
 **External validation sources:**
 * **Seismic arrivals:** NCS India, IRIS/EarthScope FDSN and GEOFON (GFZ), using iasp91 and ak135 travel times.
 * **Microseism power:** INCOIS wave-rider buoys and ECMWF ERA5 wave hindcasts (H<sub>s</sub>, T<sub>p</sub>).
-* **Wind control variable:** IMD coastal observatories at Digha, Contai and Haldia.
+* **Wind control variable:** IMD surface observations from the stations nearest the site (to be identified and confirmed before analysis).
 
 ---
 
@@ -193,7 +194,7 @@ The sums are Neumaier-compensated, so adding and removing tens of millions of te
 
 | Stage | Owner | Value | Basis |
 |---|---|---|---|
-| **4.1** Sample timestamp accuracy | Explorer GNSS / acquisition | ±1 ms vs UTC | Hardware specification; verified in the Phase 1 report |
+| **4.1** Sample timestamp accuracy | Explorer GNSS / acquisition | Millisecond-level per the vendor; **not yet measured**. Timestamps are whole milliseconds and the firmware adds a fixed 10 ms (`DATA_TIMESTAMP_OFFSET_MS`) | Explorer README and firmware `settings.h`, `main.c` @ `dde90ce`; measured in the Phase 1 report |
 | **4.2** Device protocol framing + transport | Explorer → Observer → network | ~100 ms framing + ~1 ms localhost / ~50 ms WAN | Upstream; **cannot be reduced by downstream software** |
 | **4.3a** Parse one 100 ms packet line (25 samples) | This crate | 134 ns (p10 130, p90 140) | Measured, `examples/bench.rs` |
 | **4.3b** SPSC handoff, reader → DSP thread, one-way | This crate | 175 ns for the 4 KiB packet block actually moved (33.5 ns for an 8 B value) | Measured, cross-thread ping-pong, threads not pinned |
@@ -227,7 +228,7 @@ Measured on an Apple M4 (MacBook Air, 10 cores, macOS 27.2.1, rustc 1.92.0, rele
     - station uptime, RS-232/RS-485 link stability and waveform continuity;
     - 0.5-27 Hz PPSD against NLNM/NHNM, for day/night and calm/windy periods;
     - a 6-channel HVSR baseline of Pier A-01;
-    - GNSS ±1 ms timing accuracy and clock drift.
+    - GNSS timing accuracy and clock drift, measured rather than assumed.
 - [ ] **Phase 2 (Scope Agreed Jointly after Phase 1 Evaluation):** The polarization gate, `mmap` WAL with Kafka replay, the `anyshake-hil-bench` replay suite, and open coastal Bengal Basin noise-floor and microseism datasets with a pre-print (`arXiv physics.geo-ph / cs.DC`).
 
 ---
@@ -240,8 +241,8 @@ Measured on an Apple M4 (MacBook Air, 10 cores, macOS 27.2.1, rustc 1.92.0, rele
 | **General location** | Purba Medinipur, West Bengal, India (≈ 21.88° N, 87.59° E) |
 | **Pier** | Pier A-01: interior 300 × 300 mm load-bearing RCC column tied to the pile cap, under a ventilated canopy |
 | **Instrument** | AnyShake Explorer E-C111G: 3-ch 4.5 Hz velocity geophone (EHZ/EHN/EHE) + 3-ch MEMS accelerometer (ENZ/ENN/ENE) |
-| **Channel codes** | `EH?` / `EN?` at < 250 SPS. Strict SEED band code at 250 SPS is `D` (≥ 250 to < 1000 SPS, short-period), i.e. `DH?` / `DN?` |
-| **Timing** | GNSS-disciplined, ±1 ms UTC |
+| **Channel codes** | `EH?` / `EN?` (Observer's defaults). Strict SEED band codes for a short-period sensor: `E` for 80 to < 250 SPS, `D` for 250 to < 1000 SPS, so 250 SPS data are strictly `DH?` / `DN?` |
+| **Timing** | GNSS-disciplined; accuracy to be measured in Phase 1 (vendor: millisecond-level) |
 | **Power** | Low-ripple 9-12 V DC to the instrument with battery backup; the as-built configuration and its measured uptime are documented in the Phase 1 report |
 | **Site network** | Fiber broadband; reachability independently measured by [RIPE Atlas probe #1018718](https://atlas.ripe.net/probes/1018718/) |
 | **Operator** | **Nayan Pandit**, UG Computer Science Researcher, Indian Institute of Technology (IIT) |

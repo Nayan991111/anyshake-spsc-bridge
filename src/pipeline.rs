@@ -127,7 +127,8 @@ pub enum Event {
         /// The ratio was already above the on threshold at the first sample
         /// where it exists (end of warm-up after a connect, gap or rate
         /// change): the event began earlier, so `at_ms` is only an upper
-        /// bound on the true onset.
+        /// bound on the true onset. Not flagged: onsets shortly after that
+        /// sample, which can also be late if the event began during warm-up.
         censored: bool,
     },
     /// Trigger closed.
