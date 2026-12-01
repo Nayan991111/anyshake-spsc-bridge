@@ -7,8 +7,8 @@
 //! ```
 //!
 //! Requests realtime packets (`AT+REALTIME=1`) unless `--normal` is given.
-//! Passes (exit 0) only if every sample matches and timestamps sit on the
-//! sample grid; also reports gaps per channel. Valid for the simulator's
+//! Passes (exit 0) only if every sample matches, timestamps sit on the
+//! sample grid and no channel has a gap or overlap. Valid for the simulator's
 //! GNSS mode, where Observer stamps samples with the device's time.
 
 use anyshake_spsc_bridge::continuity::{Continuity, ContinuityTracker};
@@ -117,7 +117,11 @@ fn main() {
             c.samples, c.gaps, c.missing_samples, c.overlaps
         );
     }
-    let pass = check.passed() && bad_lines == 0;
+    let discontinuous = cont.values().any(|c| c.gaps > 0 || c.overlaps > 0);
+    if discontinuous {
+        println!("observer_check: gaps or overlaps on a loss-free local link");
+    }
+    let pass = check.passed() && bad_lines == 0 && !discontinuous;
     println!("observer_check: {}", if pass { "PASS" } else { "FAIL" });
     std::process::exit(if pass { 0 } else { 1 });
 }

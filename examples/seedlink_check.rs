@@ -222,11 +222,11 @@ fn main() {
                     records += 1;
                     let rate = r.rate.round() as u32;
                     // The signal is addressed in whole milliseconds.
-                    let ts_ms = if r.start_100us % 10 == 0 {
-                        r.start_100us / 10
-                    } else {
-                        i64::MIN + 1
-                    };
+                    if r.start_100us % 10 != 0 || f64::from(rate) != r.rate {
+                        check.off_grid += 1;
+                        continue;
+                    }
+                    let ts_ms = r.start_100us / 10;
                     if check.check(&r.channel, ts_ms, rate, &r.data).is_some() && reported < 5 {
                         reported += 1;
                         eprintln!(
@@ -253,7 +253,11 @@ fn main() {
             c.samples, c.gaps, c.missing_samples, c.overlaps
         );
     }
-    let pass = check.passed() && undecodable.is_empty();
+    let discontinuous = cont.values().any(|c| c.gaps > 0 || c.overlaps > 0);
+    if discontinuous {
+        println!("seedlink_check: gaps or overlaps on a loss-free local link");
+    }
+    let pass = check.passed() && undecodable.is_empty() && !discontinuous;
     println!("seedlink_check: {}", if pass { "PASS" } else { "FAIL" });
     std::process::exit(if pass { 0 } else { 1 });
 }
@@ -316,6 +320,37 @@ mod tests {
         r[32..34].copy_from_slice(&(-10i16).to_be_bytes()); // 1/10 Hz
         r[34..36].copy_from_slice(&1i16.to_be_bytes());
         assert_eq!(decode_record(&r).unwrap().rate, 0.1);
+    }
+
+    /// 60 records captured from Observer v4.12.0's SeedLink server; the
+    /// reference decoding is ObsPy's (`tools/seedlink_reference.py`).
+    #[test]
+    fn decoding_matches_obspy_on_records_from_observer() {
+        let raw = include_bytes!("../tests/data/seedlink_observer_v4.12.0.bin");
+        let reference = include_str!("../tests/data/seedlink_observer_v4.12.0.obspy.txt");
+        let lines: Vec<&str> = reference.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(raw.len(), 520 * lines.len());
+        let mut check = SignalCheck::new(1, &["EHZ", "EHE", "EHN", "ENZ", "ENE", "ENN"]);
+        for (pkt, want) in raw.chunks_exact(520).zip(lines) {
+            assert_eq!(&pkt[..2], b"SL");
+            let r = decode_record(&pkt[8..]).unwrap();
+            let f: Vec<&str> = want.split(' ').collect();
+            let mut h = 0xCBF2_9CE4_8422_2325u64;
+            for b in r.data.iter().flat_map(|v| v.to_le_bytes()) {
+                h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3);
+            }
+            assert_eq!(r.channel, f[0]);
+            assert_eq!(r.start_100us, f[1].parse::<i64>().unwrap());
+            assert_eq!(r.rate, f[2].parse::<f64>().unwrap());
+            assert_eq!(r.data.len(), f[3].parse::<usize>().unwrap());
+            assert_eq!(h, f[4].parse::<u64>().unwrap(), "{want}");
+            // Recorded from explorer_sim with seed 1: every sample is the signal.
+            assert_eq!(
+                check.check(&r.channel, r.start_100us / 10, 250, &r.data),
+                None
+            );
+        }
+        assert!(check.passed());
     }
 
     #[test]
