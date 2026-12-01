@@ -58,12 +58,13 @@ flowchart LR
 | Per-channel continuity audit in exact integer `ms × fs` units (gap / overlap / completeness) | ✅ Implemented | 1 | `src/continuity.rs` |
 | Causal Butterworth (bilinear, prewarped SOS) and `iirnotch`-equivalent mains notches | ✅ Implemented | 1 | `src/filter.rs` |
 | Classic STA/LTA (compensated O(1) sums, no start-up ratio), recursive STA/LTA (Withers et al. 1998), on/off hysteresis | ✅ Implemented | 1 | `src/trigger.rs` |
-| Two-thread station pipeline with reconnect and capped backoff; GNSS timestamps preserved, never re-stamped | ✅ Implemented | 1 | `src/pipeline.rs`, `src/main.rs` |
+| Two-thread station pipeline with reconnect and capped backoff; GNSS timestamps preserved, never re-stamped; onsets flagged `censored` when the event was already under way at the end of warm-up (after a connect, gap or rate change), since such an onset is only an upper bound | ✅ Implemented | 1 | `src/pipeline.rs`, `src/main.rs` |
 | Realtime-mode verdict from packet sizes: confirmed on the first sub-second packet, reported unconfirmed (never "failed") after 3 one-second packets, because a 1000 ms device packet interval is indistinguishable from the normal bus | ✅ Implemented | 1 | `src/pipeline.rs` |
 | Mock Observer: 1 s normal-bus events by default, device-sized packets only after the exact single-read `AT+REALTIME=1\r\n` that Observer `1b42816` accepts ([anyshake/observer#45](https://github.com/anyshake/observer/issues/45)); deterministic synthetic seismograms | ✅ Implemented | 1 | `src/synth.rs`, `examples/mock_observer.rs` |
 | Explorer serial protocol v3: encoder byte-identical to the firmware, decoder and frame reader equivalent to Observer's (one-interval delimiter delay, 17-byte minimum, XOR, exact length), firmware variable slots including measured packet delay and GNSS status | ✅ Implemented | 1 | `src/explorer.rs` |
 | Software Explorer over TCP for an **unmodified** Observer: GNSS (system UTC) or NTP time, 3- or 6-channel, any v3 rate, drop and corruption injection; device id `SIM1` so simulated data is never mistaken for a station | ✅ Implemented | 1 | `examples/explorer_sim.rs` |
-| Time-addressed test signal (pure function of seed, channel and absolute sample index; IEEE-exact on every platform) and a checker that verifies Observer's Forwarder output sample by sample | ✅ Implemented | 1 | `src/explorer.rs`, `examples/observer_check.rs` |
+| Time-addressed test signal (pure function of seed, channel and absolute sample index; IEEE-exact on every platform) and checkers that verify Observer's Forwarder (TCP) and SeedLink 3 (miniSEED 2, INT16/INT32) output sample by sample | ✅ Implemented | 1 | `src/explorer.rs`, `examples/observer_check.rs`, `examples/seedlink_check.rs` |
+| One-command end to end with the official Observer release: download, SHA-256 check against the published digest, simulator, Forwarder, SeedLink and daemon trigger timing | ✅ Implemented | 1 | `tools/observer_e2e/run.sh` |
 | McNamara & Buland PPSD engine, equivalent to ObsPy `PPSD` (Welch, response correction, octave smoothing, 1 dB histogram); streaming windows that skip gaps rather than zero-fill | ✅ Implemented (library; daemon wiring pending) | 1 | `src/spectral.rs`, `src/ppsd.rs` |
 | E-C111G instrument response from Observer's own StationXML template; Peterson (1993) NLNM / NHNM | ✅ Implemented | 1 | `src/response.rs`, `src/noise_models.rs` |
 | Nakamura HVSR with SESAME reliability criteria | 🔲 Specified | 1 | not yet |
@@ -79,12 +80,10 @@ cargo run --release -- --once                          # attach, trigger on EHZ,
 cargo run --release --example bench                    # parse, DSP, ring and loopback measurements
 ```
 
-Run the real AnyShake Observer with no hardware: start the software Explorer, set Observer's hardware endpoint to `tcp://127.0.0.1:30100` (protocol `v3`, model `E-C111G`), then check what Observer forwards against the signal:
+Run the official AnyShake Observer release, unmodified, with no hardware. The script downloads it, checks the binary against the published SHA-256, points Observer's hardware endpoint at the software Explorer (`tcp://127.0.0.1:30100`, protocol `v3`, model `E-C111G`) and verifies everything Observer forwards and serves (about 2 minutes; ports 30100, 30000, 18000 and 8073 must be free):
 
 ```bash
-cargo run --release --example explorer_sim &                          # software Explorer on :30100
-# Observer config: "hardware": {"endpoint": "tcp://127.0.0.1:30100", "protocol": "v3", "model": "E-C111G", "timeout": 5}
-cargo run --release --example observer_check -- --seconds 120         # PASS = every forwarded sample matches
+tools/observer_e2e/run.sh v4.12.0 linux_amd64          # Apple silicon: darwin_arm64_v8a
 ```
 
 On the station host, point it at Observer's Forwarder (enabled by default on `localhost:30000`):
@@ -113,10 +112,15 @@ On the station host, point it at Observer's Forwarder (enabled by default on `lo
 | Noise models match ObsPy | Peterson NLNM / NHNM tables vs ObsPy `get_nlnm` / `get_nhnm`, 101 points each | Within 4.1×10⁻⁴ dB (ObsPy stores rounded periods and values) |
 | Failures stop, never stall | A setting invalid for the stream's rate (high-pass corner above Nyquist) on an endless real-time stream; a sample-rate change while a trigger is open | Session ends with the error and the daemon exits with status 2 (before the fix it ran silently forever); the open trigger is closed and continuity totals carry across the change. Both tests fail on the previous code |
 | Explorer encoder matches the firmware | 42 frames from the firmware's own `send_data_packet()` (`packet.c` @ `dde90ce`) compiled for the host: 3 sensor modes, GNSS and NTP, 50/100/250 SPS, 100/200 ms, all 10 variable slots, negative delay, HDOP rounding and saturation; harness clean under AddressSanitizer and UBSan | All 42 re-encoded **byte for byte**; all decode back to their inputs |
+| The official Observer release runs on the simulator | Observer v4.12.0 (`1b42816`) release binary, SHA-256 equal to the published digest, unmodified, reading `explorer_sim` over TCP | Forwarder realtime (120 s): 180 150 samples; 1 s mode (30 s): 45 000; SeedLink (90 s): 135 780; all **0 mismatches**, no gaps |
+| SeedLink decoder is independent of the checker | The 1 086 records received in one run, decoded by `seedlink_check` and by ObsPy 1.5.2 | Both decode 90 144 samples, both match the signal exactly |
+| Daemon trigger timing through Observer | Scripted 5 Hz events starting on each UTC minute (0.5 s rise); daemon on EHZ/EHE/EHN | Onsets 200 to 228 ms after every event start, identical minute to minute, no false triggers; an event under way at the end of warm-up is reported `censored=1` |
 | Observer's own reader accepts the simulator | Observer's TCP `ReadUntil`, frame-delimiter callback and v3 decoding methods (`1b42816`), extracted unmodified, reading `explorer_sim` live: 300 frames GNSS; 300 frames with every 7th dropped and every 11th corrupted; 200 frames NTP geophone-only at 100 SPS | 44 850, 40 800 and 5 970 samples, **0 mismatches**; only the stream's first frame and the deliberately corrupted ones rejected; device id, GNSS status and packet delay decoded |
 | Tests are not vacuous | Mutations: wrong Butterworth Q, warm-up gate removed, compensation removed, realtime grace shortened to 1 packet; one-sided doubling removed, 10% taper, inverted velocity-to-acceleration, no detrend, power instead of dB averaging; checksum over the header, big-endian samples, HDOP truncated, satellites unsaturated, GNSS status zeroed, negative delay wrapped | Each mutation fails the suite |
 
-Reference data are regenerated with `python3 tools/gen_reference.py > tests/data/reference.txt` (NumPy, SciPy, ObsPy); CI needs no Python. Firmware frames are regenerated with `tools/fw_golden/gen.sh <explorer checkout>`, and `tools/observer_v3/run.sh <observer checkout>` repeats the live Observer-reader check; the CI `conformance` job runs both against pinned upstream commits. No upstream code is stored in this repository: both tools compile it from a checkout.
+Reference data are regenerated with `python3 tools/gen_reference.py > tests/data/reference.txt` (NumPy, SciPy, ObsPy); CI needs no Python. Firmware frames are regenerated with `tools/fw_golden/gen.sh <explorer checkout>`, and `tools/observer_v3/run.sh <observer checkout>` repeats the live Observer-reader check; the CI `conformance` job runs both against pinned upstream commits. No upstream code is stored in this repository: both tools compile it from a checkout. The CI `observer-release` job runs `tools/observer_e2e/run.sh` with the official release on Linux x86-64 and Apple silicon.
+
+Observed in Observer v4.12.0: a SeedLink `SELECT` with `?` wildcards (for example `00E??.D`) is answered `OK` but no data follows, because `internal/service/seedlink/start.go` matches channel codes by exact lookup. `seedlink_check` therefore selects each channel by its exact code.
 
 ---
 
