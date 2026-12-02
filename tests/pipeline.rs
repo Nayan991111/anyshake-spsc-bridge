@@ -1,6 +1,9 @@
 //! End-to-end: a mock AnyShake Observer streams protocol-exact packets over
 //! a real TCP socket into the full reader / ring / DSP pipeline.
 
+use anyshake_spsc_bridge::hvsr::{
+    geomspace, Hvsr, HvsrConfig, HvsrLiveConfig, HvsrReport, HvsrStats,
+};
 use anyshake_spsc_bridge::pipeline::{run_session, Config, Event, RealtimeStatus, Report};
 use anyshake_spsc_bridge::ppsd::{Ppsd, PpsdConfig};
 use anyshake_spsc_bridge::response::Response;
@@ -334,4 +337,82 @@ fn ppsd_on_a_channel_without_a_known_response_ends_the_session() {
     let err = run_ppsd(mock, &["EXZ"]).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     assert!(err.to_string().contains("instrument code"), "{err}");
+}
+
+/// Live H/V through the full pipeline: windows aligned to absolute time,
+/// windows during a trigger rejected, and every reported curve statistic
+/// equal to the engine run directly on the samples the mock sent.
+#[test]
+fn live_hvsr_rejects_triggered_windows_and_equals_direct_computation() {
+    let mock = station(CommandHandling::Observer, vec![], vec![]);
+    let traces: Vec<Vec<f64>> = mock
+        .synths
+        .iter()
+        .map(|s| {
+            let mut s = s.clone();
+            let mut v = vec![0i32; 120 * FS as usize];
+            s.fill(&mut v);
+            v.into_iter().map(f64::from).collect()
+        })
+        .collect();
+    let live = HvsrLiveConfig {
+        window_s: 10.0,
+        windows_per_report: 4,
+        hvsr: HvsrConfig {
+            frequencies: geomspace(0.5, 40.0, 60),
+            min_fft_len: 1024,
+            ..HvsrConfig::default()
+        },
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let server = std::thread::spawn(move || {
+        let _ = mock.serve_one(&listener);
+    });
+    let cfg = Config {
+        addr,
+        hvsr_channels: Some(["EHN".into(), "EHE".into(), "EHZ".into()]),
+        hvsr: live.clone(),
+        ..Config::default()
+    };
+    let mut events = Vec::new();
+    run_session(&cfg, |e| events.push(e)).unwrap();
+    server.join().unwrap();
+
+    let triggers: Vec<(f64, f64)> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::TriggerOff { on_ms, off_ms, .. } => Some((*on_ms, *off_ms)),
+            _ => None,
+        })
+        .collect();
+    assert!(!triggers.is_empty(), "the event at 60 s triggers");
+    let reports: Vec<&HvsrReport> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Hvsr(r) => Some(r.as_ref()),
+            _ => None,
+        })
+        .collect();
+    // 11 complete 10 s windows (the grid starts 2.484 s into the data); the
+    // trigger costs one or two, leaving two reports of four.
+    assert_eq!(reports.len(), 2, "{reports:?}");
+    assert!(reports.iter().map(|r| r.rejected).sum::<usize>() >= 1);
+    let mut eng = Hvsr::new(f64::from(FS), 2500, &live.hvsr).unwrap();
+    for r in &reports {
+        assert_eq!(r.window_starts_ms.len(), 4);
+        let mut curves = Vec::new();
+        for &w in &r.window_starts_ms {
+            assert_eq!(w % 10_000, 0, "windows are aligned to absolute time");
+            let (a, b) = (w as f64, w as f64 + 10_000.0);
+            assert!(
+                triggers.iter().all(|&(on, off)| off < a || on >= b),
+                "window at {w} overlaps a trigger"
+            );
+            let i = ((w - START_MS) * i64::from(FS) / 1000) as usize;
+            let seg = |c: usize| &traces[c][i..i + 2500];
+            curves.push(eng.window_curve(seg(2), seg(1), seg(0)));
+        }
+        assert_eq!(r.stats, HvsrStats::new(&r.frequencies, &curves));
+    }
 }

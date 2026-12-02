@@ -3,7 +3,7 @@
 # Explorer simulator. Verifies every sample Observer forwards (TCP Forwarder,
 # realtime and 1 s modes) and serves (SeedLink), the bridge daemon's
 # trigger timing against the scripted events at each UTC minute, and its
-# live PPSD against the offline engine on the same samples.
+# live PPSD and H/V against the engines run offline on the same samples.
 #
 # Usage: tools/observer_e2e/run.sh [release tag] [target]
 #   defaults: v4.12.0 and linux_amd64 (darwin_arm64_v8a on Apple silicon)
@@ -63,6 +63,7 @@ run_s=$(( first + 60 + 8 - now ))
 "$bin/examples/observer_check" --seconds 60 > "$work/fwd.txt" 2>&1 & c1=$!
 "$bin/examples/seedlink_check" --seconds 60 > "$work/sl.txt" 2>&1 & c2=$!
 "$bin/anyshake-spsc-bridge" --channels EHZ,EHE,EHN --ppsd EHZ,ENZ --ppsd-length 60 --ppsd-out "$work/ppsd" \
+  --hvsr EHN,EHE,EHZ --hvsr-window 10 --hvsr-windows 3 --hvsr-out "$work/hvsr" \
   > "$work/daemon.txt" 2>&1 & d=$!; pids+=($d)
 r1=0; wait $c1 || r1=$?
 r2=0; wait $c2 || r2=$?
@@ -80,7 +81,7 @@ echo "== SeedLink wildcard selector (informational)"
 echo "== daemon triggers (waiting for $run_s s in total)"
 sleep $(( run_s > 90 ? run_s - 90 : 0 ))
 kill "$d" 2>/dev/null || true; wait "$d" 2>/dev/null || true
-grep -E "^(realtime|trigger_on|trigger_off|ppsd)" "$work/daemon.txt" || true
+grep -E "^(realtime|trigger_on|trigger_off|ppsd|hvsr)" "$work/daemon.txt" || true
 grep -q "realtime    status=confirmed samples_per_packet=25" "$work/daemon.txt" || fail "realtime switch not confirmed"
 # Scripted events start on each UTC minute with a 0.5 s rise. Every
 # uncensored onset must fall within 0.5 s after a minute, and each trigger
@@ -100,4 +101,7 @@ awk '
   }' "$work/daemon.txt" || fail "trigger timing"
 echo "== daemon PPSD (60 s windows) against the offline engine"
 "$bin/examples/ppsd_check" --dir "$work/ppsd" --length 60 | tail -6 || fail "live PPSD differs from the offline engine"
+echo "== daemon H/V (10 s windows, triggered windows rejected) against the engine"
+"$bin/examples/hvsr_check" --dir "$work/hvsr" | tail -6 || fail "live H/V differs from the engine"
+grep -q "^hvsr .*rejected=[1-9]" "$work/daemon.txt" || fail "no H/V window was rejected around the scripted events"
 echo "observer_e2e: PASS (Observer $tag $target, binary $got)"

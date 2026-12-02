@@ -14,6 +14,7 @@
 use crate::continuity::{Continuity, ContinuityTracker};
 use crate::filter::{butterworth, mains_notches, Band, Sos};
 use crate::forwarder::{parse_line, Frame, LineFramer, ParseError, CMD_REALTIME_ON};
+use crate::hvsr::{HvsrLiveConfig, HvsrReport, HvsrStream};
 use crate::ppsd::{PpsdConfig, PpsdStream};
 use crate::response::Response;
 use crate::ring::{self, Consumer, Producer};
@@ -104,6 +105,12 @@ pub struct Config {
     pub ppsd_channels: Vec<String>,
     /// PPSD window, overlap, smoothing and histogram settings.
     pub ppsd: PpsdConfig,
+    /// Channels for live H/V as [north, east, vertical], e.g. EHN, EHE, EHZ
+    /// (`None`: off). The three must share one instrument response, which
+    /// then cancels in the ratio.
+    pub hvsr_channels: Option<[String; 3]>,
+    /// H/V window, report and spectral settings.
+    pub hvsr: HvsrLiveConfig,
 }
 
 impl Default for Config {
@@ -122,6 +129,8 @@ impl Default for Config {
             notch_q: 30.0,
             ppsd_channels: Vec::new(),
             ppsd: PpsdConfig::default(),
+            hvsr_channels: None,
+            hvsr: HvsrLiveConfig::default(),
         }
     }
 }
@@ -187,6 +196,8 @@ pub enum Event {
         /// Smoothed PSD per period bin, dB.
         psd_db: Vec<f32>,
     },
+    /// One H/V report with its SESAME assessment.
+    Hvsr(Box<HvsrReport>),
 }
 
 /// Whether Observer honoured `AT+REALTIME=1`, judged from packet sizes.
@@ -617,6 +628,41 @@ fn ppsd_worker(cfg: &PpsdConfig, rx: Receiver<PpsdMsg>, tx: Sender<Result<Event,
     }
 }
 
+/// Work for the H/V thread: a block of one component (0 north, 1 east,
+/// 2 vertical), marked transient if a trigger was open during it.
+struct HvsrMsg {
+    comp: usize,
+    t0_ms: i64,
+    fs: u32,
+    data: Vec<i32>,
+    transient: bool,
+}
+
+/// Computes H/V windows off the DSP thread. Stops at the first error.
+fn hvsr_worker(cfg: &HvsrLiveConfig, rx: Receiver<HvsrMsg>, tx: Sender<Result<Event, String>>) {
+    let mut st = match HvsrStream::new(cfg) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = tx.send(Err(format!("HVSR: {e}")));
+            return;
+        }
+    };
+    for m in rx {
+        match st.push(m.comp, m.t0_ms, m.fs, &m.data, m.transient) {
+            Ok(Some(r)) => {
+                if tx.send(Ok(Event::Hvsr(Box::new(r)))).is_err() {
+                    return;
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let _ = tx.send(Err(format!("HVSR: {e}")));
+                return;
+            }
+        }
+    }
+}
+
 fn dsp_loop(
     cfg: &Config,
     mut rx: Consumer<Block, RING_BLOCKS>,
@@ -636,12 +682,17 @@ fn dsp_loop(
     };
     thread::scope(|s| -> io::Result<()> {
         let (to_worker, work) = mpsc::channel();
+        let (to_hvsr, hvsr_work) = mpsc::channel::<HvsrMsg>();
         let (results, from_worker) = mpsc::channel();
         if ppsd_on {
-            s.spawn(|| ppsd_worker(&cfg.ppsd, work, results));
-        } else {
-            drop(results);
+            let tx = results.clone();
+            s.spawn(|| ppsd_worker(&cfg.ppsd, work, tx));
         }
+        if cfg.hvsr_channels.is_some() {
+            let tx = results.clone();
+            s.spawn(|| hvsr_worker(&cfg.hvsr, hvsr_work, tx));
+        }
+        drop(results); // the workers hold the only senders
         loop {
             match rx.pop() {
                 Some(block) => {
@@ -650,8 +701,30 @@ fn dsp_loop(
                             sink(Event::Realtime(v));
                         }
                     }
-                    let verdict = route(&mut channels, cfg, &block, sink)?;
+                    let mut triggered = false;
+                    let verdict = route(&mut channels, cfg, &block, &mut |e: Event| {
+                        triggered |=
+                            matches!(e, Event::TriggerOn { .. } | Event::TriggerOff { .. });
+                        sink(e)
+                    })?;
                     let code = block.channel();
+                    if let Some(hc) = &cfg.hvsr_channels {
+                        if let Some(comp) = hc.iter().position(|c| c == code) {
+                            if !matches!(verdict, Continuity::Overlap { .. }) {
+                                // SESAME anti-triggering: a window is rejected
+                                // if any trigger was open while it was recorded.
+                                let transient =
+                                    triggered || channels.values().any(|c| c.open.is_some());
+                                let _ = to_hvsr.send(HvsrMsg {
+                                    comp,
+                                    t0_ms: block.t0_ms,
+                                    fs: block.fs,
+                                    data: block.samples().to_vec(),
+                                    transient,
+                                });
+                            }
+                        }
+                    }
                     if ppsd_on && cfg.ppsd_channels.iter().any(|c| c == code) {
                         let restart = matches!(
                             verdict,
@@ -685,8 +758,9 @@ fn dsp_loop(
                 deliver(r, sink)?;
             }
         }
-        // Let the worker finish every window already complete, in order.
+        // Let the workers finish every window already complete, in order.
         drop(to_worker);
+        drop(to_hvsr);
         for r in from_worker.iter() {
             deliver(r, sink)?;
         }

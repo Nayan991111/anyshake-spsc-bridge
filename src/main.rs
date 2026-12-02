@@ -4,6 +4,7 @@
 //! Runs until killed; reconnects with capped exponential backoff whenever
 //! Observer restarts or the link drops.
 
+use anyshake_spsc_bridge::hvsr::HvsrReport;
 use anyshake_spsc_bridge::noise_models::{nhnm_db, nlnm_db};
 use anyshake_spsc_bridge::pipeline::{run_session, Config, Event, RealtimeStatus};
 use std::io::Write;
@@ -26,6 +27,10 @@ Usage: anyshake-spsc-bridge [options]
   --ppsd LIST          channels with a live PPSD, e.g. EHZ,EHN,EHE [none]
   --ppsd-length SEC    PPSD window, 50% overlap          [3600]
   --ppsd-out DIR       append each window to DIR/ppsd_<channel>.csv
+  --hvsr N,E,Z         live H/V on these channels, e.g. EHN,EHE,EHZ [off]
+  --hvsr-window SEC    H/V window length                [60]
+  --hvsr-windows N     accepted windows per H/V report  [30]
+  --hvsr-out DIR       append each report to DIR/hvsr.csv
   --once               exit after the first session instead of reconnecting
   -h, --help           show this help
 ";
@@ -34,12 +39,14 @@ struct Opts {
     cfg: Config,
     once: bool,
     ppsd_out: Option<PathBuf>,
+    hvsr_out: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Opts, String> {
     let mut cfg = Config::default();
     let mut once = false;
     let mut ppsd_out = None;
+    let mut hvsr_out = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
@@ -80,6 +87,24 @@ fn parse_args() -> Result<Opts, String> {
                 cfg.ppsd.ppsd_length_s = num("--ppsd-length", value("--ppsd-length")?)?
             }
             "--ppsd-out" => ppsd_out = Some(PathBuf::from(value("--ppsd-out")?)),
+            "--hvsr" => {
+                let v: Vec<String> = value("--hvsr")?
+                    .split(',')
+                    .map(|s| s.trim().to_owned())
+                    .collect();
+                let [n, e, z]: [String; 3] = v
+                    .try_into()
+                    .map_err(|_| "--hvsr needs three channels: north,east,vertical".to_string())?;
+                cfg.hvsr_channels = Some([n, e, z]);
+            }
+            "--hvsr-window" => cfg.hvsr.window_s = num("--hvsr-window", value("--hvsr-window")?)?,
+            "--hvsr-windows" => {
+                let v = value("--hvsr-windows")?;
+                cfg.hvsr.windows_per_report = v
+                    .parse()
+                    .map_err(|_| format!("--hvsr-windows: '{v}' is not a whole number"))?;
+            }
+            "--hvsr-out" => hvsr_out = Some(PathBuf::from(value("--hvsr-out")?)),
             "--once" => once = true,
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown option '{other}'")),
@@ -88,10 +113,14 @@ fn parse_args() -> Result<Opts, String> {
     if ppsd_out.is_some() && cfg.ppsd_channels.is_empty() {
         return Err("--ppsd-out needs --ppsd".into());
     }
+    if hvsr_out.is_some() && cfg.hvsr_channels.is_none() {
+        return Err("--hvsr-out needs --hvsr".into());
+    }
     Ok(Opts {
         cfg,
         once,
         ppsd_out,
+        hvsr_out,
     })
 }
 
@@ -168,7 +197,58 @@ fn utc(ms: f64) -> String {
     )
 }
 
-fn log(event: &Event, ppsd_out: Option<&Path>) {
+/// Appends one H/V report to `dir/hvsr.csv` (mean curve per frequency).
+fn append_hvsr(dir: &Path, r: &HvsrReport) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("hvsr.csv");
+    let new = !path.exists();
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
+    let mut line = String::new();
+    if new {
+        line.push_str("first_utc,last_utc,window_s,windows,rejected,f0_hz,a0,reliability,clarity,window_starts_ms");
+        for x in &r.frequencies {
+            line.push_str(&format!(",{x:.6}"));
+        }
+        line.push('\n');
+    }
+    let flags = |b: &[bool]| {
+        b.iter()
+            .map(|&x| if x { '1' } else { '0' })
+            .collect::<String>()
+    };
+    let (f0, a0, rel, cla) = match &r.sesame {
+        Some(s) => (
+            format!("{:.6}", s.f0),
+            format!("{:.4}", s.a0),
+            flags(&s.reliability),
+            flags(&s.clarity),
+        ),
+        None => (String::new(), String::new(), String::new(), String::new()),
+    };
+    line.push_str(&format!(
+        "{},{},{},{},{},{f0},{a0},{rel},{cla},{}",
+        utc(r.first_ms as f64),
+        utc(r.last_ms as f64),
+        r.window_s,
+        r.stats.windows,
+        r.rejected,
+        r.window_starts_ms
+            .iter()
+            .map(|t| t.to_string())
+            .collect::<Vec<_>>()
+            .join(" ")
+    ));
+    for v in &r.stats.mean {
+        line.push_str(&format!(",{v:.6}"));
+    }
+    line.push('\n');
+    f.write_all(line.as_bytes())
+}
+
+fn log(event: &Event, ppsd_out: Option<&Path>, hvsr_out: Option<&Path>) {
     match event {
         Event::TriggerOn { channel, at_ms, censored } => println!(
             "trigger_on  chan={channel} onset={} censored={}",
@@ -203,6 +283,32 @@ fn log(event: &Event, ppsd_out: Option<&Path>) {
                 }
             }
         }
+        Event::Hvsr(r) => {
+            let head = format!(
+                "hvsr        from={} to={} windows={} rejected={}",
+                utc(r.first_ms as f64),
+                utc(r.last_ms as f64),
+                r.stats.windows,
+                r.rejected
+            );
+            match &r.sesame {
+                Some(s) => println!(
+                    "{head} f0_hz={:.3} a0={:.2} reliability={}/3 clarity={}/6 reliable={} clear={}",
+                    s.f0,
+                    s.a0,
+                    s.reliability.iter().filter(|&&x| x).count(),
+                    s.clarity.iter().filter(|&&x| x).count(),
+                    u8::from(s.reliable()),
+                    u8::from(s.clear())
+                ),
+                None => println!("{head} peak=none"),
+            }
+            if let Some(dir) = hvsr_out {
+                if let Err(e) = append_hvsr(dir, r) {
+                    eprintln!("hvsr_write_err error=\"{e}\"");
+                }
+            }
+        }
         Event::Realtime(RealtimeStatus::Unconfirmed) => println!(
             "realtime    status=unconfirmed reason=\"only 1 s packets: request ignored, or device packet interval is 1000 ms\""
         ),
@@ -221,6 +327,7 @@ fn main() -> ExitCode {
         cfg,
         once,
         ppsd_out,
+        hvsr_out,
     } = match parse_args() {
         Ok(v) => v,
         Err(msg) => {
@@ -235,7 +342,7 @@ fn main() -> ExitCode {
     let mut backoff = Duration::from_secs(1);
     loop {
         println!("connect     addr={} at={}", cfg.addr, utc(now_ms()));
-        match run_session(&cfg, |e| log(&e, ppsd_out.as_deref())) {
+        match run_session(&cfg, |e| log(&e, ppsd_out.as_deref(), hvsr_out.as_deref())) {
             Ok(r) => {
                 backoff = Duration::from_secs(1);
                 println!(
