@@ -27,6 +27,7 @@ pub mod continuity;
 pub mod explorer;
 pub mod filter;
 pub mod forwarder;
+pub mod hvsr;
 pub mod noise_models;
 pub mod pipeline;
 pub mod ppsd;
