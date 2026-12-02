@@ -1,20 +1,20 @@
 # ⚡ anyshake-spsc-bridge
 
-### **Non-Intrusive Rust Companion for AnyShake Observer: Lock-Free SPSC Ingestion, Verified STA/LTA Triggering and an ObsPy-Equivalent PPSD Engine (NLNM/NHNM) for the 0.5-27 Hz Passband; HVSR, Polarization Gating and a Crash-Consistent WAL on a Dated Build Schedule**
+### **Non-Intrusive Rust Companion for AnyShake Observer: Lock-Free SPSC Ingestion, Verified STA/LTA Triggering an ObsPy-Equivalent PPSD Engine (NLNM/NHNM) and SESAME-Assessed HVSR for the 0.5-27 Hz Passband; Polarization Gating and a Crash-Consistent WAL on a Dated Build Schedule**
 
 ![Platform](https://img.shields.io/badge/PLATFORM-ARM64_LINUX_%7C_APPLE_SILICON-black?style=for-the-badge&logo=linux)
 ![Rust](https://img.shields.io/badge/RUST-1.75%2B-orange?style=for-the-badge&logo=rust)
 ![Passband](https://img.shields.io/badge/PASSBAND-0.5--27_Hz_%7C_6--CH-008080?style=for-the-badge)
 ![STA/LTA](https://img.shields.io/badge/STA%2FLTA-O%281%29_PER_SAMPLE_%7C_NO_PER--SAMPLE_ALLOCATION-brightgreen?style=for-the-badge)
-![Status](https://img.shields.io/badge/STATUS-v0.6_LIVE_PPSD%2C_VERIFIED_ON_THE_OFFICIAL_OBSERVER_RELEASE_%7C_AWAITING_HARDWARE-orange?style=for-the-badge)
+![Status](https://img.shields.io/badge/STATUS-v0.7_LIVE_PPSD_%2B_HVSR%2C_VERIFIED_ON_THE_OFFICIAL_OBSERVER_RELEASE_%7C_AWAITING_HARDWARE-orange?style=for-the-badge)
 ![License](https://img.shields.io/badge/LICENSE-MIT-blue?style=for-the-badge)
 [![CI](https://github.com/Nayan991111/anyshake-spsc-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/Nayan991111/anyshake-spsc-bridge/actions/workflows/ci.yml)
 
-> **Deployment Status:** `v0.6: Forwarder ingestion, continuity audit, trigger path and live PPSD, each verified against AnyShake Observer, SciPy or ObsPy; the official Observer v4.12.0 release runs unmodified on a firmware-exact Explorer simulator, sample-exact on Linux and Apple silicon`. *AnyShake Explorer (E-C111G) evaluation unit shipped; Phase 1 station commissioning and the 10-day baseline evaluation agreed with the AnyShake Team follow on arrival.*
+> **Deployment Status:** `v0.7: Forwarder ingestion, continuity audit, trigger path, live PPSD and live HVSR with the SESAME criteria, each verified against AnyShake Observer, SciPy or ObsPy; the official Observer v4.12.0 release runs unmodified on a firmware-exact Explorer simulator, sample-exact on Linux and Apple silicon`. *AnyShake Explorer (E-C111G) evaluation unit shipped; Phase 1 station commissioning and the 10-day baseline evaluation agreed with the AnyShake Team follow on arrival.*
 
 `anyshake-spsc-bridge` is an optional, **downstream companion daemon** written in **Rust** for the [**AnyShake Project**](https://anyshake.org/) by SensePlex Limited. It attaches to **AnyShake Observer's TCP Forwarder Service** on `127.0.0.1` and **does not modify, replace or duplicate** any Observer service (SeedLink, Archiver, MiniSEED, QuakeSense, TCP Forwarder, Nexus). Observer remains the core station server. This crate adds four capabilities on top of it. Each is either built and verified today or on a dated build schedule with a stated acceptance test ([engineering schedule](#engineering-schedule)); nothing is reported as done before its test passes:
 
-1. **Streaming site-quality certification:** McNamara & Buland PPSD against Peterson's NLNM/NHNM, and Nakamura HVSR, computed live instead of through offline MiniSEED export and ObsPy scripts. *PPSD: built, runs live in the daemon, bit-identical to ObsPy in the configuration tested (100 SPS, 600 s windows). HVSR: milestone M1, target 15 Dec 2026.*
+1. **Streaming site-quality certification:** McNamara & Buland PPSD against Peterson's NLNM/NHNM, and Nakamura HVSR, computed live instead of through offline MiniSEED export and ObsPy scripts. *PPSD: built, runs live in the daemon, bit-identical to ObsPy in the configuration tested (100 SPS, 600 s windows). HVSR: built (milestone M1, done 2 Dec 2026), live in the daemon, equal to hvsrpy to about 1e-14 window by window with identical SESAME verdicts.*
 2. **6-channel polarization gating** of STA/LTA candidates, to suppress urban and structural false triggers. *Milestone M3: built and validated on synthetic wavefields by 31 Jan 2027; field evaluation on the Phase 1 catalog.*
 3. **WAN-outage resilience** through an `mmap` circular write-ahead log (WAL) that replays missed windows with their original GNSS timestamps (target: zero frames lost). *Milestone M2, target 31 Dec 2026.*
 4. **Low edge footprint**, so spectral and polarization analytics can run on a low-power ARM64 SBC alongside Observer. *Measured on an Apple M4; the station host is measured at commissioning (M4).*
@@ -34,15 +34,15 @@ flowchart LR
     F --> S["Classic STA/LTA<br/>+ on/off hysteresis"]
     S -->|"candidate onset"| Q["Polarization gate<br/>rectilinearity · Z-R coherence"]
     H --> E["Live PPSD, worker thread<br/>vs NLNM/NHNM"]
-    H --> V["HVSR · SESAME criteria"]
+    H --> V["Live HVSR, worker thread<br/>SESAME criteria · anti-trigger"]
     D -->|"pop"| W[("mmap circular WAL<br/>flash-wear batched")]
     W -->|"replay on WAN restore"| K["Apache Kafka (KRaft)<br/>→ TimescaleDB / remote archive"]
 
     classDef done fill:#dafbe1,stroke:#1a7f37,stroke-width:2px,color:#0b3d17
     classDef planned fill:#f6f8fa,stroke:#8c959f,stroke-width:1.5px,stroke-dasharray:5 3,color:#24292f
     classDef external fill:#ddf4ff,stroke:#0969da,stroke-width:1.5px,color:#0a3069
-    class C,D,H,F,S,E done
-    class V,Q,W,K planned
+    class C,D,H,F,S,E,V done
+    class Q,W,K planned
     class A,B,P external
 ```
 
@@ -69,7 +69,8 @@ flowchart LR
 | McNamara & Buland PPSD engine, equivalent to ObsPy `PPSD` (Welch, response correction, octave smoothing, 1 dB histogram); streaming windows that restart at gaps rather than zero-fill | ✅ Implemented | 1 | `src/spectral.rs`, `src/ppsd.rs` |
 | Live PPSD in the daemon (`--ppsd EHZ,EHN,EHE`): computed on its own thread so a window never delays triggering; each window logged against NLNM/NHNM where they are defined (0.5 to 10 Hz of the passband) and appended to CSV (`--ppsd-out DIR`) | ✅ Implemented | 1 | `src/pipeline.rs`, `src/main.rs`, `examples/ppsd_check.rs` |
 | E-C111G instrument response from Observer's own StationXML template; Peterson (1993) NLNM / NHNM | ✅ Implemented | 1 | `src/response.rs`, `src/noise_models.rs` |
-| Nakamura HVSR with SESAME reliability criteria | 🔲 Specified | 1 | not yet |
+| Nakamura HVSR: linear detrend, Tukey taper, Konno-Ohmachi smoothing, lognormal statistics, and all nine SESAME (2004) reliability and clarity criteria with the values behind each verdict | ✅ Implemented | 1 | `src/hvsr.rs` |
+| Live HVSR in the daemon (`--hvsr EHN,EHE,EHZ`): windows aligned to absolute sample time so the three components cut identical windows; a window is used only if all three are complete and gap-free, and rejected if any trigger was open during it (SESAME anti-triggering); a report with its SESAME verdict every N windows, appended to CSV (`--hvsr-out DIR`) | ✅ Implemented | 1 | `src/hvsr.rs`, `src/pipeline.rs`, `src/main.rs`, `examples/hvsr_check.rs` |
 | Polarization covariance gate (rectilinearity, Z-R coherence) | 🔲 Specified | 2 | not yet |
 | `mmap` circular WAL + deterministic Kafka replay | 🔲 Specified | 2 | not yet |
 
@@ -92,7 +93,8 @@ On the station host, point it at Observer's Forwarder (enabled by default on `lo
 
 ```bash
 ./target/release/anyshake-spsc-bridge --addr 127.0.0.1:30000 --channels EHZ --on 3.5 --off 1.5 \
-    --ppsd EHZ,EHN,EHE --ppsd-out ./ppsd          # hourly PPSD windows, 50% overlap
+    --ppsd EHZ,EHN,EHE --ppsd-out ./ppsd \        # hourly PPSD windows, 50% overlap
+    --hvsr EHN,EHE,EHZ --hvsr-out ./hvsr          # H/V every 30 one-minute windows, SESAME verdict
 ```
 
 ---
@@ -110,6 +112,11 @@ On the station host, point it at Observer's Forwarder (enabled by default on `lo
 | End-to-end over real TCP | Mock Observer, 6 ch × 250 SPS, 120 s, event at 60 s; then with one missing packet and one corrupted line | One trigger at 60.0-60.25 s; gaps counted to the exact sample; 1 checksum error; 0 ring overflows. With the gap at 50.1 s the re-warmed LTA first exists at 60.096 s, after the event began, so that detection is reported `censored` |
 | Realtime switch is verified, not assumed | Mock that obeys the command, mock that ignores it, and no request; plus a 1 s event arriving before the switch | Confirmed (25 samples/packet), Unconfirmed, no verdict; the pre-switch 1 s event never yields a false verdict |
 | Mock matches Observer's command handling | The four byte patterns from anyshake/observer#45 sent over real TCP | Switches only on a single CRLF write, exactly as Observer does |
+| HVSR matches hvsrpy | hvsrpy 2.1.0 on the same windows (its own split): a resonator site (2 Hz, Q 4), a site without resonance, and a damped soil layer over a half-space (Vs 200 m/s, H 25 m, impedance ratio 0.25, 5% damping); `tools/gen_hvsr_reference.py` | Per-window curves within 1.8×10⁻¹⁴ (relative), mean and spread within 2.1×10⁻¹⁵; window peaks on the same grid points; SESAME reliability and clarity verdicts **identical** criterion by criterion |
+| HVSR recovers a known site | The damped-layer case | Mean-curve peak 1.969 Hz against the layer's analytic peak 1.965 Hz (within one 3.1% grid step); reliable, and clear (5 of 6). The resonator case peaks within two σ_f of its analytic 1.984 Hz |
+| SESAME thresholds | Synthetic curves placed just inside and just outside every threshold, in all five f₀ bands of the ε/θ table | Each verdict flips exactly at its threshold; perturbing any threshold (θ, ε, 2/3, 200, A₀ > 2, 5%, A₀/2, factor 4), the horizontal combination, the detrend, the taper, the truncation, the plateau rule or the n−1 denominator fails the suite |
+| Live HVSR equals the engine | Mock Observer, 120 s, 10 s windows, an event at 60 s | Windows on the absolute 10 s grid; windows overlapping the trigger rejected; every reported statistic **identical** to the engine run on the samples sent. Disabling the anti-trigger rejection fails the test |
+| Live HVSR through the official Observer | `tools/observer_e2e/run.sh`: daemon with `--hvsr EHN,EHE,EHZ --hvsr-window 10` on Observer v4.12.0; `hvsr_check` recomputes each report from the test signal at the window starts it lists | Every report's 200 values print identically; the window holding each scripted event is rejected |
 | Live PPSD equals the engine | Mock Observer, 120 s, 60 s windows on EHZ (velocity) and ENZ (acceleration); then with a missing packet and a corrupted line | Windows at 0, 30 and 60 s, **identical** to the engine run offline on the samples sent; with gaps, windows restart after each gap (30.1 s, and 50.1 s on EHZ) and never span one. Dropping the reset or freezing the window clock fails the tests |
 | Live PPSD through the official Observer | `tools/observer_e2e/run.sh`: daemon with `--ppsd EHZ,ENZ --ppsd-length 60` on Observer v4.12.0; `ppsd_check` recomputes each logged window from the test signal at its start time | Every window's 81 bins print identically |
 | PPSD matches ObsPy | ObsPy `PPSD` on two 900 s E-C111G channels (EHZ velocity, ENZ acceleration), 100 SPS, 600 s windows; traces generated bit-identically in Rust and Python | Smoothed PSD **bit-identical** (388 of 388 float32 values, 0 ulp); histogram identical; Welch PSD within 1.2×10⁻¹⁴ of `matplotlib.mlab.psd` |
@@ -124,7 +131,7 @@ On the station host, point it at Observer's Forwarder (enabled by default on `lo
 | Observer's own reader accepts the simulator | Observer's TCP `ReadUntil`, frame-delimiter callback and v3 decoding methods (`1b42816`), extracted unmodified, reading `explorer_sim` live: 300 frames GNSS; 300 frames with every 7th dropped and every 11th corrupted; 200 frames NTP geophone-only at 100 SPS | 44 850, 40 800 and 5 970 samples, **0 mismatches**; only the stream's first frame and the deliberately corrupted ones rejected; device id, GNSS status and packet delay decoded |
 | Tests are not vacuous | Mutations: wrong Butterworth Q, warm-up gate removed, compensation removed, realtime grace shortened to 1 packet; one-sided doubling removed, 10% taper, inverted velocity-to-acceleration, no detrend, power instead of dB averaging; checksum over the header, big-endian samples, HDOP truncated, satellites unsaturated, GNSS status zeroed, negative delay wrapped; DSP failure no longer shutting the socket; rate change without closing the trigger; one sine coefficient perturbed | Each mutation fails the suite |
 
-Reference data are regenerated with `python3 tools/gen_reference.py > tests/data/reference.txt` (NumPy, SciPy, ObsPy); CI needs no Python. Firmware frames are regenerated with `tools/fw_golden/gen.sh <explorer checkout>`, and `tools/observer_v3/run.sh <observer checkout>` repeats the live Observer-reader check; the CI `conformance` job runs both against pinned upstream commits. No upstream code is stored in this repository: both tools compile it from a checkout. The CI `observer-release` job runs `tools/observer_e2e/run.sh` with the official release on Linux x86-64 and Apple silicon.
+Reference data are regenerated with `python3 tools/gen_reference.py > tests/data/reference.txt` (NumPy, SciPy, ObsPy) and `python3 tools/gen_hvsr_reference.py` (hvsrpy 2.1.0, used as a black box through its public API; GPL-3.0, so none of its code is in this repository); CI needs no Python. Firmware frames are regenerated with `tools/fw_golden/gen.sh <explorer checkout>`, and `tools/observer_v3/run.sh <observer checkout>` repeats the live Observer-reader check; the CI `conformance` job runs both against pinned upstream commits. No upstream code is stored in this repository: both tools compile it from a checkout. The CI `observer-release` job runs `tools/observer_e2e/run.sh` with the official release on Linux x86-64 and Apple silicon.
 
 Observed in Observer v4.12.0: a SeedLink `SELECT` with `?` wildcards (for example `00E??.D`) is answered `OK` but no data follows, because `internal/service/seedlink/start.go` matches channel codes by exact lookup. `seedlink_check` therefore selects each channel by its exact code.
 
@@ -141,13 +148,18 @@ This follows McNamara & Buland (2004):
 * **No high-pass filter is applied before the PPSD.** A 0.5 Hz high-pass would bias power at the lower band edge, which is exactly the band being certified. Thermal drift below 0.05 Hz falls outside the reported band and is handled by detrending and tapering.
 
 ### 2. Horizontal-to-Vertical Spectral Ratio (HVSR)
-This follows Nakamura (1989), computed on the velocity channels:
+This follows Nakamura (1989), with the conventions of SESAME (2004) and hvsrpy (Vantassel). Per window, each component is linearly detrended, Tukey-tapered (10%) and zero-padded to a power of two; the horizontal amplitude spectra are combined (geometric mean by default), each spectrum is smoothed with the Konno and Ohmachi (1998) window, and the ratio is taken after smoothing:
 
 ```math
-\mathrm{H/V}(f) \;=\; \frac{\sqrt{\tfrac{1}{2}\left(|N(f)|^{2} + |E(f)|^{2}\right)}}{|Z(f)|} \;=\; \sqrt{\frac{S_{\mathrm{EHN}}(f) + S_{\mathrm{EHE}}(f)}{2\,S_{\mathrm{EHZ}}(f)}}
+\mathrm{H/V}(f_c) \;=\; \frac{\mathcal{K}_{b}\!\left[\sqrt{|N(f)|\,|E(f)|}\,\right](f_c)}{\mathcal{K}_{b}\!\left[|Z(f)|\right](f_c)},
+\qquad
+W_{b}(f, f_c) \;=\; \left[\frac{\sin\!\left(b \log_{10}(f/f_c)\right)}{b \log_{10}(f/f_c)}\right]^{4},\quad b = 40
 ```
 
-* **Reliability criteria:** peaks are accepted or rejected using the SESAME (2004) criteria for window count, peak stability, and the f₀ standard deviation.
+where $\mathcal{K}_b$ is the weighted mean under $W_b$. The window is truncated at $|b\log_{10}(f/f_c)| \le 3$, as in hvsrpy; keeping it whole changes curves by about 2% at low frequencies, so the setting is reported with results. The three geophones nominally share one response (Observer's E-C111G metadata gives all three the same), so it cancels in the ratio and no instrument correction is applied; unit-to-unit gain differences between the geophones are not corrected and are a stated limitation until measured on the calibration bench. Across windows the curve is treated as lognormal: the mean curve is the geometric mean and $\sigma_A = \exp(\mathrm{std}\,\ln \mathrm{H/V})$.
+
+* **SESAME (2004) criteria:** reliability (i) $f_0 > 10/l_w$, (ii) $n_c = l_w n_w f_0 > 200$, (iii) $\sigma_A < 2$ for $0.5f_0 < f < 2f_0$ (3 below 0.5 Hz); clarity (i)-(ii) the curve falls below $A_0/2$ within a factor of 4 on each side, (iii) $A_0 > 2$, (iv) the peaks of the curves $A \cdot \sigma_A^{\pm1}$ lie within 5% of $f_0$, (v) $\sigma_f < \varepsilon(f_0)$, (vi) $\sigma_A(f_0) < \theta(f_0)$, with the frequency-dependent thresholds of the SESAME table. A peak is reliable if all three hold and clear if at least five of six do.
+* **Anti-triggering:** windows during which any STA/LTA trigger was open are rejected, as SESAME requires windows free of transients. The first fraction of a second before a declared onset can remain in the preceding window.
 * **Isolating building sway:** calm nocturnal windows (01:00-04:00 IST) are compared against high-wind windows. Peaks that are horizontal-dominant and scale with wind speed are classed as structural sway modes of the RCC frame, not ground response. The expected range is about 2-5 Hz for a low-rise frame, and the actual values will be measured during commissioning, not assumed.
 
 ### 3. Three-Component Polarization
@@ -232,7 +244,7 @@ Measured on an Apple M4 (MacBook Air, 10 cores, macOS 27.2.1, rustc 1.92.0, rele
   - [ ] An **Initial Technical Report** to the AnyShake Team covering:
     - station uptime, RS-232/RS-485 link stability and waveform continuity;
     - 0.5-27 Hz PPSD, compared with NLNM/NHNM where those are defined (periods from 0.1 s, so 0.5 to 10 Hz), for day/night and calm/windy periods;
-    - a 6-channel HVSR baseline of Pier A-01;
+    - an HVSR baseline of Pier A-01 with its SESAME verdict, for the velocity triad and, separately, the acceleration triad;
     - GNSS timing accuracy and clock drift, measured rather than assumed.
 ### Engineering schedule
 
@@ -240,7 +252,7 @@ The software below is built and validated without hardware, ahead of need; deplo
 
 | Milestone | Deliverable | Acceptance test | Target | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| **M1** | Nakamura HVSR (Konno-Ohmachi smoothing, window selection) with the SESAME (2004) reliability and clear-peak criteria, live in the daemon | Same windows as an independent reference implementation: H/V curve agreement to a stated numerical tolerance and identical criterion-by-criterion SESAME verdicts; synthetic layered-site cases with a known resonance | 15 Dec 2026 | Scheduled |
+| **M1** | Nakamura HVSR (Konno-Ohmachi smoothing, window selection) with the SESAME (2004) reliability and clear-peak criteria, live in the daemon | Same windows as an independent reference implementation: H/V curve agreement to a stated numerical tolerance and identical criterion-by-criterion SESAME verdicts; synthetic layered-site cases with a known resonance | 15 Dec 2026 | **Done 2 Dec 2026**: hvsrpy 2.1.0 agreement to 1.8×10⁻¹⁴ with identical verdicts; damped-layer site recovered within 0.2% |
 | **M2** | `mmap` circular write-ahead log with replay at original GNSS timestamps | Crash fuzzing: process killed at random points, recovery yields an exact prefix of what was written; forced link-down replay through the official Observer end to end with **0** frames lost, checked sample by sample | 31 Dec 2026 | Scheduled |
 | **M3** | 6-channel polarization gate on STA/LTA candidates | Stage A: ROC on synthetic body-wave and structural-resonance wavefields (31 Jan 2027). Stage B: false-trigger reduction against a manually reviewed Phase 1 catalog, target > 70% | 31 Jan 2027 (A) | Scheduled |
 | **M4** | Station host footprint and timing | Peak memory with live PPSD and HVSR, CPU per second of data, and GNSS timestamp accuracy measured on the station host | At commissioning | Awaiting hardware |
@@ -277,8 +289,10 @@ The software below is built and validated without hardware, ahead of need; deplo
 1. Peterson, J. (1993). *Observations and modeling of seismic background noise.* USGS Open-File Report 93-322.
 2. McNamara, D. E., & Buland, R. P. (2004). Ambient noise levels in the continental United States. *BSSA*, 94(4), 1517-1527.
 3. Nakamura, Y. (1989). A method for dynamic characteristics estimation of subsurface using microtremor on the ground surface. *QR of RTRI*, 30(1), 25-33.
-4. SESAME European Research Project (2004). *Guidelines for the implementation of the H/V spectral ratio technique on ambient vibrations.* WP12, Deliverable D23.12.
-5. Vidale, J. E. (1986). Complex polarization analysis of particle motion. *BSSA*, 76(5), 1393-1405.
-6. Jurkevics, A. (1988). Polarization analysis of three-component array data. *BSSA*, 78(5), 1725-1743.
-7. Withers, M., Aster, R., Young, C., Beiriger, J., Harris, M., Moore, S., & Trujillo, J. (1998). A comparison of select trigger algorithms for automated global seismic phase and event detection. *BSSA*, 88(1), 95-106.
-8. Neumaier, A. (1974). Rundungsfehleranalyse einiger Verfahren zur Summation endlicher Summen. *ZAMM*, 54(1), 39-51.
+4. Konno, K., & Ohmachi, T. (1998). Ground-motion characteristics estimated from spectral ratio between horizontal and vertical components of microtremor. *BSSA*, 88(1), 228-241.
+5. Vantassel, J. P. hvsrpy: a Python package for horizontal-to-vertical spectral ratio processing (v2.1.0). https://github.com/jpvantassel/hvsrpy
+6. SESAME European Research Project (2004). *Guidelines for the implementation of the H/V spectral ratio technique on ambient vibrations.* WP12, Deliverable D23.12.
+7. Vidale, J. E. (1986). Complex polarization analysis of particle motion. *BSSA*, 76(5), 1393-1405.
+8. Jurkevics, A. (1988). Polarization analysis of three-component array data. *BSSA*, 78(5), 1725-1743.
+9. Withers, M., Aster, R., Young, C., Beiriger, J., Harris, M., Moore, S., & Trujillo, J. (1998). A comparison of select trigger algorithms for automated global seismic phase and event detection. *BSSA*, 88(1), 95-106.
+10. Neumaier, A. (1974). Rundungsfehleranalyse einiger Verfahren zur Summation endlicher Summen. *ZAMM*, 54(1), 39-51.
