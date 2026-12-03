@@ -17,7 +17,21 @@ target="${2:-linux_amd64}"
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
 work="$(mktemp -d)"
 pids=()
-cleanup() { for p in "${pids[@]:-}"; do kill "$p" 2>/dev/null || true; done; rm -rf "$work"; }
+# Stops the background processes, waits until each has really exited (Observer
+# writes files while shutting down), then removes the work directory. The
+# script's exit status is the checks' status, never the cleanup's.
+cleanup() {
+  local rc=$? p i
+  for p in "${pids[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null || true; done
+  for p in "${pids[@]:-}"; do
+    [ -n "$p" ] || continue
+    for i in $(seq 50); do kill -0 "$p" 2>/dev/null || break; sleep 0.2; done
+    kill -9 "$p" 2>/dev/null || true
+  done
+  for i in 1 2 3 4 5; do rm -rf "$work" 2>/dev/null && break; sleep 1; done
+  [ ! -d "$work" ] || echo "note: could not remove $work" >&2
+  exit "$rc"
+}
 trap cleanup EXIT
 fail() { echo "observer_e2e: FAIL: $*"; exit 1; }
 
