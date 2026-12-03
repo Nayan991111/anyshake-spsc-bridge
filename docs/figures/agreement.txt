@@ -1,0 +1,7 @@
+# Written by tools/figures/make_figures.py; agreement measured before drawing.
+# numpy 2.5.3, obspy 1.5.2, matplotlib 3.11.2
+H/V site A: 12 windows; vs hvsrpy 2.1.0 worst relative difference 1.7e-15 per window, 9.3e-16 mean curve; std(ln) 4.4e-16 absolute; SESAME reliability 3/3 and clarity 6/6, identical to hvsrpy
+H/V site C: 15 windows; vs hvsrpy 2.1.0 worst relative difference 1.2e-15 per window, 2.8e-16 mean curve; std(ln) 2.2e-16 absolute; SESAME reliability 3/3 and clarity 5/6, identical to hvsrpy
+PPSD: 47 one-hour windows (50% overlap) of a synthetic 24 h E-C111G velocity channel; 5687/5687 smoothed PSD values bit-identical to ObsPy 1.5.2; histogram identical; instrument response |H|^2 equal to the ObsPy metadata within 1.1e-15
+STA/LTA: classic 0.0e+00 and recursive 0.0e+00 of full scale from ObsPy; trigger on/off samples identical: [[6003, 6297], [9015, 9214]]
+Latency figure: medians and p10/p90 from benchmarks/2026-11-28-apple-m4.txt (Apple M4, 15 trials); DSP scaled from ns/sample to a 25-sample packet; derived whole-packet sum 2414 ns

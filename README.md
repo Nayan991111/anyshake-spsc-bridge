@@ -19,6 +19,59 @@
 3. **WAN-outage resilience** through a crash-consistent circular write-ahead log (WAL) that replays missed windows with their original GNSS timestamps (target: zero frames lost). *Milestone M2, target 31 Dec 2026. The log itself is built and verified under a crash fault model (3 Dec 2026); kill fuzzing of a real process, daemon integration and link-down replay through Observer are the remaining parts.*
 4. **Low edge footprint**, so spectral and polarization analytics can run on a low-power ARM64 SBC alongside Observer. *Measured on an Apple M4; the station host is measured at commissioning (M4).*
 
+## Contents
+
+[Results at a glance](#-results-at-a-glance) · [Architecture](#%EF%B8%8F-non-intrusive-companion-architecture-05-27-hz-nominal-passband) · [Implementation status](#-implementation-status) · [Verification](#-verification) · [Methodology](#-signal-processing-methodology) · [Timing budget](#%EF%B8%8F-timing-budget) · [Roadmap and schedule](#%EF%B8%8F-phased-collaboration-roadmap-agreed-phase-1-gate) · [Station](#%EF%B8%8F-station-metadata--attribution) · [Citing](#-citing) · [References](#-references)
+
+---
+
+## 📈 Results at a glance
+
+Every figure below is drawn by [`tools/figures/make_figures.py`](tools/figures/make_figures.py) from this crate's own engine output ([`examples/figure_data.rs`](examples/figure_data.rs)), on the same inputs the reference tests use. Before drawing, the script recomputes the independent reference (ObsPy, run live on the same samples) or loads it (the committed hvsrpy outputs), and it refuses to draw if they disagree. The agreement it measured is recorded in [`docs/figures/agreement.txt`](docs/figures/agreement.txt). All inputs are synthetic, with known answers. No station data exists yet: the Explorer is awaiting commissioning.
+
+**Horizontal-to-vertical spectral ratio against hvsrpy 2.1.0.**
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/figures/hvsr_dark.png">
+  <img alt="H/V curves of two synthetic sites: this crate's mean curve overlaid on hvsrpy's, with per-window curves, the lognormal standard-deviation band, the window f0 band and the analytic resonance; below, the relative difference between the two mean curves, at most 9.3e-16" src="docs/figures/hvsr_light.png">
+</picture>
+
+Site A (a 2 Hz resonator, Q = 4) and site C (a damped soil layer over a half-space: Vs 200 m/s, H 25 m, impedance ratio 0.25, damping 5%), on hvsrpy's own windows. Worst relative difference per window **1.7×10⁻¹⁵** (A) and **1.2×10⁻¹⁵** (C); the mean curves are exactly equal at 93 and 87 of 150 frequencies. SESAME verdicts are identical criterion by criterion: A reliable (3/3) and clear (6/6), C reliable (3/3) and clear (5/6). The site-C mean-curve peak, 1.969 Hz, sits within one grid step of the layer's analytic peak, 1.965 Hz. Site A's mean-curve peak, 1.879 Hz, lies within two standard deviations of the window peak frequencies (2σf) of its analytic resonance, 1.984 Hz, which the test asserts. The third reference case (no resonance, not drawn) agrees to 1.8×10⁻¹⁴.
+
+**Probabilistic power spectral density against ObsPy 1.5.2.**
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/figures/ppsd_dark.png">
+  <img alt="PPSD probability density of 47 hourly windows of a synthetic 24-hour velocity channel with the mode and Peterson's NLNM and NHNM" src="docs/figures/ppsd_light.png">
+</picture>
+
+A synthetic day on the E-C111G velocity channel (EHZ), 100 SPS: 24 hourly noise segments following a daily cycle, plus three local events. One-hour windows at 50% overlap give 47 windows. All **5,687 of 5,687** smoothed PSD values are bit-identical to ObsPy's `PPSD` run on the same integer samples, and so is the histogram. The shape of the density reflects the synthetic noise, not a real site.
+
+**STA/LTA triggering against ObsPy.**
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/figures/stalta_dark.png">
+  <img alt="A synthetic record with two events, its classic and recursive STA/LTA from this crate and ObsPy's classic STA/LTA, the on and off thresholds, and the trigger windows" src="docs/figures/stalta_light.png">
+</picture>
+
+STA 1 s, LTA 10 s, on 3.5 / off 1.5. The classic and recursive characteristic functions equal ObsPy's (`classic_sta_lta_py`, `recursive_sta_lta_py`) with zero difference on this record. The triggers open and close on the same samples as `trigger_onset`: 6003 to 6297 and 9015 to 9214.
+
+**Per-packet cost on the development machine.**
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/figures/latency_dark.png">
+  <img alt="Measured per-stage cost of one 100 ms packet on an Apple M4, from 33 ns to 188 ns, and the derived 2.4 microsecond cost of a whole six-channel packet, against the 100 ms packet period" src="docs/figures/latency_light.png">
+</picture>
+
+Medians with p10 to p90 over 15 trials from [`benchmarks/2026-11-28-apple-m4.txt`](benchmarks/2026-11-28-apple-m4.txt) (Apple M4, release build). The hatched bar is derived, not measured: the sum for a six-channel packet with three channels triggered, 2.4 µs, about 0.0024% of the 100 ms packet period. The station host is measured separately at commissioning (milestone M4).
+
+Reproduce (needs Python with NumPy, ObsPy and matplotlib):
+
+```bash
+cargo run --release --example figure_data -- /tmp/figdata
+python3 tools/figures/make_figures.py /tmp/figdata
+```
+
 ---
 
 ## 🏗️ Non-Intrusive Companion Architecture (0.5-27 Hz Nominal Passband)
@@ -288,15 +341,30 @@ The software below is built and validated without hardware, ahead of need; deplo
 
 ---
 
+## 📝 Citing
+
+If this software contributes to your work, please cite it; [`CITATION.cff`](CITATION.cff) has the details, and GitHub shows them under "Cite this repository". A versioned Zenodo DOI will be minted with the next release. Please also cite the AnyShake Project, and the reference implementations this crate is verified against (ObsPy, hvsrpy), listed below.
+
+---
+
 ## 📚 References
 
-1. Peterson, J. (1993). *Observations and modeling of seismic background noise.* USGS Open-File Report 93-322.
-2. McNamara, D. E., & Buland, R. P. (2004). Ambient noise levels in the continental United States. *BSSA*, 94(4), 1517-1527.
-3. Nakamura, Y. (1989). A method for dynamic characteristics estimation of subsurface using microtremor on the ground surface. *QR of RTRI*, 30(1), 25-33.
-4. Konno, K., & Ohmachi, T. (1998). Ground-motion characteristics estimated from spectral ratio between horizontal and vertical components of microtremor. *BSSA*, 88(1), 228-241.
-5. Vantassel, J. P. hvsrpy: a Python package for horizontal-to-vertical spectral ratio processing (v2.1.0). https://github.com/jpvantassel/hvsrpy
-6. SESAME European Research Project (2004). *Guidelines for the implementation of the H/V spectral ratio technique on ambient vibrations.* WP12, Deliverable D23.12.
-7. Vidale, J. E. (1986). Complex polarization analysis of particle motion. *BSSA*, 76(5), 1393-1405.
-8. Jurkevics, A. (1988). Polarization analysis of three-component array data. *BSSA*, 78(5), 1725-1743.
-9. Withers, M., Aster, R., Young, C., Beiriger, J., Harris, M., Moore, S., & Trujillo, J. (1998). A comparison of select trigger algorithms for automated global seismic phase and event detection. *BSSA*, 88(1), 95-106.
-10. Neumaier, A. (1974). Rundungsfehleranalyse einiger Verfahren zur Summation endlicher Summen. *ZAMM*, 54(1), 39-51.
+**Methods implemented**
+
+1. Peterson, J. (1993). *Observations and modeling of seismic background noise.* U.S. Geological Survey Open-File Report 93-322. [doi:10.3133/ofr93322](https://doi.org/10.3133/ofr93322)
+2. McNamara, D. E., & Buland, R. P. (2004). Ambient noise levels in the continental United States. *Bulletin of the Seismological Society of America*, 94(4), 1517-1527. [doi:10.1785/012003001](https://doi.org/10.1785/012003001)
+3. Nakamura, Y. (1989). A method for dynamic characteristics estimation of subsurface using microtremor on the ground surface. *Quarterly Report of the Railway Technical Research Institute*, 30(1), 25-33.
+4. Konno, K., & Ohmachi, T. (1998). Ground-motion characteristics estimated from spectral ratio between horizontal and vertical components of microtremor. *Bulletin of the Seismological Society of America*, 88(1), 228-241. [doi:10.1785/BSSA0880010228](https://doi.org/10.1785/BSSA0880010228)
+5. SESAME Team (2004). *Guidelines for the implementation of the H/V spectral ratio technique on ambient vibrations: measurements, processing and interpretation.* SESAME European research project, WP12, Deliverable D23.12. [earth-prints.org/handle/2122/8423](https://www.earth-prints.org/handle/2122/8423)
+6. Withers, M., Aster, R., Young, C., Beiriger, J., Harris, M., Moore, S., & Trujillo, J. (1998). A comparison of select trigger algorithms for automated global seismic phase and event detection. *Bulletin of the Seismological Society of America*, 88(1), 95-106.
+7. Neumaier, A. (1974). Rundungsfehleranalyse einiger Verfahren zur Summation endlicher Summen. *ZAMM*, 54, 39-51.
+
+**Methods scheduled (milestone M3)**
+
+8. Vidale, J. E. (1986). Complex polarization analysis of particle motion. *Bulletin of the Seismological Society of America*, 76(5), 1393-1405.
+9. Jurkevics, A. (1988). Polarization analysis of three-component array data. *Bulletin of the Seismological Society of America*, 78(5), 1725-1743.
+
+**Reference implementations this crate is verified against**
+
+10. Beyreuther, M., Barsch, R., Krischer, L., Megies, T., Behr, Y., & Wassermann, J. (2010). ObsPy: A Python toolbox for seismology. *Seismological Research Letters*, 81(3), 530. [doi:10.1785/gssrl.81.3.530](https://doi.org/10.1785/gssrl.81.3.530)
+11. Vantassel, J. P. (2025). hvsrpy: An open-source Python package for microtremor and earthquake horizontal-to-vertical spectral ratio processing. *Seismological Research Letters*, 96(4), 2671-2682. [doi:10.1785/0220240395](https://doi.org/10.1785/0220240395); software: [doi:10.5281/zenodo.3666956](https://doi.org/10.5281/zenodo.3666956) (version 2.1.0 used here).

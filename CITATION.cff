@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "anyshake-spsc-bridge: a non-intrusive Rust companion for AnyShake Observer"
+abstract: >-
+  Downstream companion daemon for AnyShake Observer: lock-free SPSC ingestion of
+  Observer's TCP Forwarder, continuity audit, STA/LTA triggering, live PPSD
+  verified bit-identical to ObsPy, live H/V with SESAME criteria verified against
+  hvsrpy, and a crash-consistent write-ahead log.
+type: software
+authors:
+  - family-names: Pandit
+    given-names: Nayan
+    orcid: "https://orcid.org/0009-0001-2837-2987"
+repository-code: "https://github.com/Nayan991111/anyshake-spsc-bridge"
+license: MIT
+version: 0.7.1
+keywords:
+  - seismology
+  - AnyShake
+  - PPSD
+  - HVSR
+  - STA/LTA
+  - Rust
+  - write-ahead log
