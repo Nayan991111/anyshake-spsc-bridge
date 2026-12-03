@@ -19,6 +19,8 @@
 //! * [`synth`]: deterministic synthetic seismograms and a mock Observer.
 //! * [`explorer`]: the Explorer's serial protocol v3 and a time-addressed
 //!   test signal, for driving an unmodified Observer without hardware.
+//! * [`hvsr`]: Nakamura H/V with Konno-Ohmachi smoothing and SESAME criteria.
+//! * [`wal`]: crash-consistent circular write-ahead log.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
@@ -36,3 +38,4 @@ pub mod ring;
 pub mod spectral;
 pub mod synth;
 pub mod trigger;
+pub mod wal;

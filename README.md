@@ -16,7 +16,7 @@
 
 1. **Streaming site-quality certification:** McNamara & Buland PPSD against Peterson's NLNM/NHNM, and Nakamura HVSR, computed live instead of through offline MiniSEED export and ObsPy scripts. *PPSD: built, runs live in the daemon, bit-identical to ObsPy in the configuration tested (100 SPS, 600 s windows). HVSR: built (milestone M1, done 2 Dec 2026), live in the daemon, equal to hvsrpy to about 1e-14 window by window with identical SESAME verdicts.*
 2. **6-channel polarization gating** of STA/LTA candidates, to suppress urban and structural false triggers. *Milestone M3: built and validated on synthetic wavefields by 31 Jan 2027; field evaluation on the Phase 1 catalog.*
-3. **WAN-outage resilience** through an `mmap` circular write-ahead log (WAL) that replays missed windows with their original GNSS timestamps (target: zero frames lost). *Milestone M2, target 31 Dec 2026.*
+3. **WAN-outage resilience** through a crash-consistent circular write-ahead log (WAL) that replays missed windows with their original GNSS timestamps (target: zero frames lost). *Milestone M2, target 31 Dec 2026. The log itself is built and verified under a crash fault model (3 Dec 2026); kill fuzzing of a real process, daemon integration and link-down replay through Observer are the remaining parts.*
 4. **Low edge footprint**, so spectral and polarization analytics can run on a low-power ARM64 SBC alongside Observer. *Measured on an Apple M4; the station host is measured at commissioning (M4).*
 
 ---
@@ -35,7 +35,7 @@ flowchart LR
     S -->|"candidate onset"| Q["Polarization gate<br/>rectilinearity · Z-R coherence"]
     H --> E["Live PPSD, worker thread<br/>vs NLNM/NHNM"]
     H --> V["Live HVSR, worker thread<br/>SESAME criteria · anti-trigger"]
-    D -->|"pop"| W[("mmap circular WAL<br/>flash-wear batched")]
+    D -->|"pop"| W[("circular WAL<br/>crash-consistent, batched sync")]
     W -->|"replay on WAN restore"| K["Apache Kafka (KRaft)<br/>→ TimescaleDB / remote archive"]
 
     classDef done fill:#dafbe1,stroke:#1a7f37,stroke-width:2px,color:#0b3d17
@@ -72,7 +72,8 @@ flowchart LR
 | Nakamura HVSR: linear detrend, Tukey taper, Konno-Ohmachi smoothing, lognormal statistics, and all nine SESAME (2004) reliability and clarity criteria with the values behind each verdict | ✅ Implemented | 1 | `src/hvsr.rs` |
 | Live HVSR in the daemon (`--hvsr EHN,EHE,EHZ`): windows cut on a sample count the three components share (Observer stamps packets off the sample grid, with read jitter, so samples are counted, not derived from the clock) so the components cut identical windows; a window is used only if all three are complete and gap-free, and rejected if any trigger was open during it (SESAME anti-triggering); a report with its SESAME verdict every N windows, appended to CSV (`--hvsr-out DIR`) | ✅ Implemented | 1 | `src/hvsr.rs`, `src/pipeline.rs`, `src/main.rs`, `examples/hvsr_check.rs` |
 | Polarization covariance gate (rectilinearity, Z-R coherence) | 🔲 Specified | 2 | not yet |
-| `mmap` circular WAL + deterministic Kafka replay | 🔲 Specified | 2 | not yet |
+| Crash-consistent circular WAL (library): pre-allocated file, CRC-32C records, two alternating checkpoints, generation floor against stale bytes, eviction counted when full; durable sync is `F_FULLFSYNC` on macOS (the standard library's `sync_data`) | ✅ Implemented (library) | 2 | `src/wal.rs`, `tests/wal_crash.rs` |
+| WAL in the daemon + replay to a remote sink after a link outage (Kafka in Phase 2) | 🔲 Specified (M2) | 2 | not yet |
 
 ### Quick start (no hardware needed)
 
@@ -123,6 +124,8 @@ On the station host, point it at Observer's Forwarder (enabled by default on `lo
 | PPSD matches ObsPy | ObsPy `PPSD` on two 900 s E-C111G channels (EHZ velocity, ENZ acceleration), 100 SPS, 600 s windows; traces generated bit-identically in Rust and Python | Smoothed PSD **bit-identical** (388 of 388 float32 values, 0 ulp); histogram identical; Welch PSD within 1.2×10⁻¹⁴ of `matplotlib.mlab.psd` |
 | E-C111G metadata is self-consistent | Observer's StationXML template: A0, poles, gains; ObsPy evalresp vs bare poles and zeros | \|H(4.5 Hz)\| = 1 within 1.4×10⁻⁸; poles give 0.500 Hz, h = 0.707 and 27.0 Hz; evalresp equals poles and zeros within 7.7×10⁻¹⁶ |
 | Noise models match ObsPy | Peterson NLNM / NHNM tables vs ObsPy `get_nlnm` / `get_nhnm`, 101 points each | Within 4.1×10⁻⁴ dB (ObsPy stores rounded periods and values) |
+| WAL recovery is an exact prefix | `tests/wal_crash.rs`: a simulated disk that, on a power cut, persists any subset of the unsynced 512-byte sectors in any order, and on a process kill persists every completed write; faults also injected inside operations (the Nth write or sync fails, that write torn in half). 300 000 random workloads of appends, syncs, acknowledgements and checkpoints on small logs that wrap and overflow: 72.0 M records, 5.43 M power cuts (1.45 M inside an operation), 3.98 M process kills, 3.09 M wraps | After every recovery: the records are exactly those appended, from the recovered head on, with none after a gap; every record synced before the cut is present; a process kill loses nothing; the head never passes unacknowledged records unless counted as dropped. **0 failures.** The run found three stale-data defects in earlier versions of the design (a stale record re-linked by a newer wrap marker, by an empty-log checkpoint, and by a wrap marker torn across two sectors into a valid older marker); the generation floor closes all three, and 5 000 cases run in CI |
+| WAL mutations | Floor not checked; acknowledged space reused before its checkpoint; eviction not checkpointed before reuse; record CRC or sequence number not checked; generation and floor not persisted at open; `create` not zeroing old content | Each fails the suite. One check survives by design: the wrap-marker CRC (a marker carries no data and the record after it is checked in full) |
 | Failures stop, never stall | A setting invalid for the stream's rate (high-pass corner above Nyquist) on an endless real-time stream; a sample-rate change while a trigger is open | Session ends with the error and the daemon exits with status 2 (before the fix it ran silently forever); the open trigger is closed and continuity totals carry across the change. Both tests fail on the previous code |
 | Explorer encoder matches the firmware | 42 frames from the firmware's own `send_data_packet()` (`packet.c` @ `dde90ce`) compiled for the host: 3 sensor modes, GNSS and NTP, 50/100/250 SPS, 100/200 ms, all 10 variable slots, negative delay, HDOP rounding and saturation; harness clean under AddressSanitizer and UBSan | All 42 re-encoded **byte for byte**; all decode back to their inputs |
 | The official Observer release runs on the simulator | Observer v4.12.0 (`1b42816`) release binary, SHA-256 equal to the published digest, unmodified, reading `explorer_sim` over TCP | Forwarder realtime (120 s): 180 150 samples; 1 s mode (30 s): 45 000; SeedLink (90 s): 135 780; all **0 mismatches**, no gaps or overlaps (both checkers fail on either) |
@@ -254,11 +257,11 @@ The software below is built and validated without hardware, ahead of need; deplo
 | Milestone | Deliverable | Acceptance test | Target | Status |
 | :--- | :--- | :--- | :--- | :--- |
 | **M1** | Nakamura HVSR (Konno-Ohmachi smoothing, window selection) with the SESAME (2004) reliability and clear-peak criteria, live in the daemon | Same windows as an independent reference implementation: H/V curve agreement to a stated numerical tolerance and identical criterion-by-criterion SESAME verdicts; synthetic layered-site cases with a known resonance | 15 Dec 2026 | **Done 2 Dec 2026**: hvsrpy 2.1.0 agreement to 1.8×10⁻¹⁴ with identical verdicts; damped-layer site recovered within 0.2% |
-| **M2** | `mmap` circular write-ahead log with replay at original GNSS timestamps | Crash fuzzing: process killed at random points, recovery yields an exact prefix of what was written; forced link-down replay through the official Observer end to end with **0** frames lost, checked sample by sample | 31 Dec 2026 | Scheduled |
+| **M2** | Crash-consistent circular write-ahead log with replay at original GNSS timestamps | Crash fuzzing: process killed at random points, recovery yields an exact prefix of what was written; forced link-down replay through the official Observer end to end with **0** frames lost, checked sample by sample | 31 Dec 2026 | In progress: log built; exact-prefix recovery verified under a simulated power-cut, torn-write and kill model (3 Dec). Real-process kill fuzzing and Observer replay pending |
 | **M3** | 6-channel polarization gate on STA/LTA candidates | Stage A: ROC on synthetic body-wave and structural-resonance wavefields (31 Jan 2027). Stage B: false-trigger reduction against a manually reviewed Phase 1 catalog, target > 70% | 31 Jan 2027 (A) | Scheduled |
 | **M4** | Station host footprint and timing | Peak memory with live PPSD and HVSR, CPU per second of data, and GNSS timestamp accuracy measured on the station host | At commissioning | Awaiting hardware |
 
-- [ ] **Phase 2 (Scope Agreed Jointly after Phase 1 Evaluation):** The polarization gate, `mmap` WAL with Kafka replay, the `anyshake-hil-bench` replay suite, and open coastal Bengal Basin noise-floor and microseism datasets with a pre-print (`arXiv physics.geo-ph / cs.DC`).
+- [ ] **Phase 2 (Scope Agreed Jointly after Phase 1 Evaluation):** The polarization gate, Kafka replay from the WAL, the `anyshake-hil-bench` replay suite, and open coastal Bengal Basin noise-floor and microseism datasets with a pre-print (`arXiv physics.geo-ph / cs.DC`).
 
 ---
 
