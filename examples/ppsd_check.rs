@@ -1,18 +1,21 @@
 //! Checks the daemon's live PPSD output (`--ppsd-out DIR`) recorded while
 //! Observer ran on the Explorer simulator: every window is recomputed
 //! offline from the test signal at the window's start time and must print
-//! identically, period by period.
+//! identically, period by period. The start time must name its sample
+//! within the simulator's `--phase-ms` and `--jitter-ms`.
 //!
 //! ```text
 //! cargo run --release --example ppsd_check -- --dir DIR [--seed 1] [--rate 250] [--length 3600]
+//!     [--phase-ms 0] [--jitter-ms 0]
 //! ```
 
-use anyshake_spsc_bridge::explorer::{SampleType, TestSignal};
+use anyshake_spsc_bridge::explorer::{SampleType, TestSignal, Timing};
 use anyshake_spsc_bridge::ppsd::{Ppsd, PpsdConfig};
 use anyshake_spsc_bridge::response::Response;
 
 fn main() {
     let (mut dir, mut seed, mut rate, mut length) = (String::new(), 1u64, 250u32, 3600.0f64);
+    let mut timing = Timing::default();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let v = args.next().unwrap_or_default();
@@ -21,8 +24,10 @@ fn main() {
             "--seed" => seed = v.parse().expect("--seed"),
             "--rate" => rate = v.parse().expect("--rate"),
             "--length" => length = v.parse().expect("--length"),
+            "--phase-ms" => timing.phase_ms = v.parse().expect("--phase-ms"),
+            "--jitter-ms" => timing.jitter_ms = v.parse().expect("--jitter-ms"),
             _ => {
-                eprintln!("usage: ppsd_check --dir DIR [--seed N] [--rate SPS] [--length S]");
+                eprintln!("usage: ppsd_check --dir DIR [--seed N] [--rate SPS] [--length S] [--phase-ms MS] [--jitter-ms MS]");
                 std::process::exit(2);
             }
         }
@@ -33,7 +38,6 @@ fn main() {
         ..PpsdConfig::default()
     };
     let sig = TestSignal::new(seed, rate);
-    let period_ms = i64::from(1000 / rate);
     let (mut windows, mut bad) = (0u64, 0u64);
     for (i, code) in codes.iter().enumerate() {
         let path = format!("{dir}/ppsd_{code}.csv");
@@ -62,13 +66,16 @@ fn main() {
             let f: Vec<&str> = line.split(',').collect();
             let start_ms: i64 = f[1].parse().expect("start_ms");
             windows += 1;
-            if start_ms % period_ms != 0 {
-                eprintln!("{code} {}: start off the sample grid", f[0]);
+            let Some(n0) = timing.sample_index(start_ms, rate) else {
+                eprintln!(
+                    "{code} {}: start further from the sample grid than {timing:?} allows",
+                    f[0]
+                );
                 bad += 1;
                 continue;
-            }
+            };
             let mut x = vec![0i32; p.window_len()];
-            sig.fill(id, t, start_ms / period_ms, &mut x);
+            sig.fill(id, t, n0, &mut x);
             let w: Vec<f64> = x.iter().map(|&v| f64::from(v)).collect();
             let want: Vec<String> = p
                 .process_window(&w)

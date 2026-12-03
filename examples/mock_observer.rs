@@ -45,6 +45,7 @@ fn main() {
         realtime_samples: 25,
         seconds,
         start_ms: now_ms,
+        late_ms: 0,
         synths: (0..6)
             .map(|c| {
                 Synth::new(

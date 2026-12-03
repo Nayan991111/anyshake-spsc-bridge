@@ -3,8 +3,11 @@
 //! Observer stamps each packet with the UTC time of its first sample,
 //! truncated to whole milliseconds. Packet `k + 1` is contiguous with packet
 //! `k` when it starts `n_k / fs` seconds later. Comparisons are done in exact
-//! integer units of `ms * fs`, so no floating-point tolerance creeps in; the
-//! only slack allowed is the 1 ms timestamp truncation.
+//! integer units of `ms * fs`, so no floating-point tolerance creeps in. The
+//! slack allowed is the 1 ms timestamp truncation or half a sample, whichever
+//! is larger: a stamp exactly half a sample off counts as contiguous, so the
+//! firmware's own 2 ms interval tolerance (`PACKET_INTERVAL_TOLERANCE_MS`)
+//! never reads as a one-sample gap at 250 SPS.
 //!
 //! At sample rates above 500 SPS a one-sample gap is no longer than the
 //! truncation error and cannot be told apart from jitter; such rates are
@@ -65,8 +68,8 @@ impl ContinuityTracker {
             Some((expected, _)) => {
                 // Offset in ms*fs units; one sample is 1000 units.
                 let delta = start - expected;
-                if delta.abs() < fs_i {
-                    // Within the 1 ms truncation window.
+                if delta.abs() < fs_i || delta.abs() <= 500 {
+                    // Within the 1 ms truncation or half a sample.
                     Continuity::Contiguous
                 } else {
                     // Round to the nearest whole sample.
@@ -143,6 +146,19 @@ mod tests {
         assert_eq!(t.gaps, 2);
         assert_eq!(t.missing_samples, 26);
         assert_eq!(t.overlaps, 1);
+    }
+
+    #[test]
+    fn firmware_interval_tolerance_is_not_a_gap() {
+        // The firmware feeds its watchdog while consecutive stamps differ
+        // from the interval by at most 2 ms: half a sample at 250 SPS.
+        let mut t = ContinuityTracker::default();
+        t.observe(0, 250, 25);
+        assert_eq!(t.observe(102, 250, 25), Continuity::Contiguous);
+        assert_eq!(t.observe(200, 250, 25), Continuity::Contiguous);
+        // 3 ms is closer to one sample than to none.
+        assert_eq!(t.observe(303, 250, 25), Continuity::Gap { samples: 1 });
+        assert_eq!(t.observe(400, 250, 25), Continuity::Overlap { samples: 1 });
     }
 
     #[test]

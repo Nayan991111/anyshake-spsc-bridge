@@ -36,6 +36,7 @@ fn station(command: CommandHandling, skip: Vec<usize>, corrupt: Vec<usize>) -> M
         realtime_samples: 25,
         seconds: 120,
         start_ms: START_MS,
+        late_ms: 0,
         synths,
         skip_packets: skip,
         corrupt_packets: corrupt,
@@ -339,12 +340,17 @@ fn ppsd_on_a_channel_without_a_known_response_ends_the_session() {
     assert!(err.to_string().contains("instrument code"), "{err}");
 }
 
-/// Live H/V through the full pipeline: windows aligned to absolute time,
-/// windows during a trigger rejected, and every reported curve statistic
-/// equal to the engine run directly on the samples the mock sent.
+/// Live H/V through the full pipeline on a device-like clock: stamps 1 ms
+/// off the 4 ms sample grid and up to 2 ms late (the firmware's own interval
+/// tolerance). Windows during a trigger are rejected, no gap is invented, and
+/// every reported curve statistic equals the engine run directly on the
+/// samples the mock sent.
 #[test]
-fn live_hvsr_rejects_triggered_windows_and_equals_direct_computation() {
-    let mock = station(CommandHandling::Observer, vec![], vec![]);
+fn live_hvsr_on_a_device_clock_rejects_triggered_windows_and_equals_direct_computation() {
+    let mut mock = station(CommandHandling::Observer, vec![], vec![]);
+    let start = START_MS + 1;
+    mock.start_ms = start;
+    mock.late_ms = 2;
     let traces: Vec<Vec<f64>> = mock
         .synths
         .iter()
@@ -394,8 +400,14 @@ fn live_hvsr_rejects_triggered_windows_and_equals_direct_computation() {
             _ => None,
         })
         .collect();
-    // 11 complete 10 s windows (the grid starts 2.484 s into the data); the
-    // trigger costs one or two, leaving two reports of four.
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::Gap { .. } | Event::Overlap { .. })),
+        "stamp jitter within the firmware's tolerance is not a gap"
+    );
+    // 12 complete 10 s windows from the first sample; the trigger costs one
+    // or two, leaving two reports of four.
     assert_eq!(reports.len(), 2, "{reports:?}");
     assert!(reports.iter().map(|r| r.rejected).sum::<usize>() >= 1);
     let mut eng = Hvsr::new(f64::from(FS), 2500, &live.hvsr).unwrap();
@@ -403,13 +415,17 @@ fn live_hvsr_rejects_triggered_windows_and_equals_direct_computation() {
         assert_eq!(r.window_starts_ms.len(), 4);
         let mut curves = Vec::new();
         for &w in &r.window_starts_ms {
-            assert_eq!(w % 10_000, 0, "windows are aligned to absolute time");
+            let i = ((w - start) * i64::from(FS) / 1000) as usize;
+            assert_eq!(
+                i % 2500,
+                0,
+                "windows start every 2500 samples from the first"
+            );
             let (a, b) = (w as f64, w as f64 + 10_000.0);
             assert!(
                 triggers.iter().all(|&(on, off)| off < a || on >= b),
                 "window at {w} overlaps a trigger"
             );
-            let i = ((w - START_MS) * i64::from(FS) / 1000) as usize;
             let seg = |c: usize| &traces[c][i..i + 2500];
             curves.push(eng.window_curve(seg(2), seg(1), seg(0)));
         }

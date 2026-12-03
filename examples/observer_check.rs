@@ -4,15 +4,17 @@
 //! ```text
 //! cargo run --release --example observer_check -- [--addr 127.0.0.1:30000]
 //!     [--seed 1] [--seconds 120] [--codes EHZ,EHE,EHN,ENZ,ENE,ENN] [--normal]
+//!     [--phase-ms 0] [--jitter-ms 0]
 //! ```
 //!
 //! Requests realtime packets (`AT+REALTIME=1`) unless `--normal` is given.
-//! Passes (exit 0) only if every sample matches, timestamps sit on the
-//! sample grid and no channel has a gap or overlap. Valid for the simulator's
+//! Passes (exit 0) only if every sample matches, every timestamp names its
+//! sample within the simulator's `--phase-ms` and `--jitter-ms`, and no
+//! channel has a gap or overlap. Valid for the simulator's
 //! GNSS mode, where Observer stamps samples with the device's time.
 
 use anyshake_spsc_bridge::continuity::{Continuity, ContinuityTracker};
-use anyshake_spsc_bridge::explorer::SignalCheck;
+use anyshake_spsc_bridge::explorer::{SignalCheck, Timing};
 use anyshake_spsc_bridge::forwarder::{parse_line, Frame, LineFramer, CMD_REALTIME_ON};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -25,6 +27,7 @@ fn main() {
     let mut seconds = 120u64;
     let mut codes = "EHZ,EHE,EHN,ENZ,ENE,ENN".to_owned();
     let mut realtime = true;
+    let mut timing = Timing::default();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         if a == "--normal" {
@@ -37,14 +40,16 @@ fn main() {
             "--seed" => seed = v.parse().expect("--seed"),
             "--seconds" => seconds = v.parse().expect("--seconds"),
             "--codes" => codes = v,
+            "--phase-ms" => timing.phase_ms = v.parse().expect("--phase-ms"),
+            "--jitter-ms" => timing.jitter_ms = v.parse().expect("--jitter-ms"),
             _ => {
-                eprintln!("usage: observer_check [--addr A] [--seed N] [--seconds S] [--codes C,..] [--normal]");
+                eprintln!("usage: observer_check [--addr A] [--seed N] [--seconds S] [--codes C,..] [--normal] [--phase-ms MS] [--jitter-ms MS]");
                 std::process::exit(2);
             }
         }
     }
     let codes: Vec<&str> = codes.split(',').collect();
-    let mut check = SignalCheck::new(seed, &codes);
+    let mut check = SignalCheck::new(seed, &codes).with_timing(timing);
     let mut cont: BTreeMap<String, ContinuityTracker> = BTreeMap::new();
     let mut s = TcpStream::connect(&addr).unwrap_or_else(|e| {
         eprintln!("observer_check: cannot connect to {addr}: {e}");

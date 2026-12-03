@@ -208,7 +208,7 @@ fn append_hvsr(dir: &Path, r: &HvsrReport) -> std::io::Result<()> {
         .open(&path)?;
     let mut line = String::new();
     if new {
-        line.push_str("first_utc,last_utc,window_s,windows,rejected,f0_hz,a0,reliability,clarity,window_starts_ms");
+        line.push_str("first_utc,last_utc,window_s,windows,rejected,degenerate,f0_hz,a0,reliability,clarity,window_starts_ms");
         for x in &r.frequencies {
             line.push_str(&format!(",{x:.6}"));
         }
@@ -229,12 +229,13 @@ fn append_hvsr(dir: &Path, r: &HvsrReport) -> std::io::Result<()> {
         None => (String::new(), String::new(), String::new(), String::new()),
     };
     line.push_str(&format!(
-        "{},{},{},{},{},{f0},{a0},{rel},{cla},{}",
+        "{},{},{},{},{},{},{f0},{a0},{rel},{cla},{}",
         utc(r.first_ms as f64),
         utc(r.last_ms as f64),
         r.window_s,
         r.stats.windows,
         r.rejected,
+        r.degenerate,
         r.window_starts_ms
             .iter()
             .map(|t| t.to_string())
@@ -285,11 +286,12 @@ fn log(event: &Event, ppsd_out: Option<&Path>, hvsr_out: Option<&Path>) {
         }
         Event::Hvsr(r) => {
             let head = format!(
-                "hvsr        from={} to={} windows={} rejected={}",
+                "hvsr        from={} to={} windows={} rejected={} degenerate={}",
                 utc(r.first_ms as f64),
                 utc(r.last_ms as f64),
                 r.stats.windows,
-                r.rejected
+                r.rejected,
+                r.degenerate
             );
             match &r.sesame {
                 Some(s) => println!(

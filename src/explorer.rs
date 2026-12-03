@@ -668,6 +668,59 @@ impl TestSignal {
     }
 }
 
+/// Packet timestamps relative to the sample grid, for the simulator and the
+/// checks that read its samples back.
+///
+/// A real Explorer stamps a packet with its clock reading at the first
+/// sample, truncated to milliseconds: off the sample grid by a constant
+/// phase, and late by a varying fraction (truncation, read latency) that the
+/// firmware bounds at 2 ms between packets (`PACKET_INTERVAL_TOLERANCE_MS`).
+/// Here every stamp is the grid time plus `phase_ms` plus a lateness of 0 to
+/// `jitter_ms`, a deterministic function of the packet number so that runs
+/// repeat exactly.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Timing {
+    /// Constant offset of every stamp from the sample grid, ms.
+    pub phase_ms: i64,
+    /// Largest lateness of a stamp, ms.
+    pub jitter_ms: i64,
+}
+
+impl Timing {
+    /// Checks that every stamp still names one sample at `rate` SPS (the
+    /// lateness stays below one sample period).
+    pub fn validate(&self, rate: u32) -> Result<(), String> {
+        if rate == 0 || 1000 % rate != 0 {
+            return Err(format!("{rate} SPS has no whole-millisecond period"));
+        }
+        let period = i64::from(1000 / rate);
+        if !(0..period).contains(&self.jitter_ms) {
+            return Err(format!(
+                "jitter {} ms must be at least 0 and below the {period} ms period",
+                self.jitter_ms
+            ));
+        }
+        Ok(())
+    }
+
+    /// Stamp of packet `k` whose first sample lies on the grid at `grid_ms`.
+    pub fn stamp(&self, grid_ms: i64, k: i64) -> i64 {
+        let late = (splitmix64(k as u64 ^ 0x7469_6D69_6E67) % (self.jitter_ms as u64 + 1)) as i64;
+        grid_ms + self.phase_ms + late
+    }
+
+    /// Index (since the epoch) of the sample a stamp belongs to at `rate`
+    /// SPS, or `None` if the stamp is later than the jitter allows.
+    pub fn sample_index(&self, stamp_ms: i64, rate: u32) -> Option<i64> {
+        if rate == 0 || 1000 % rate != 0 {
+            return None;
+        }
+        let period = i64::from(1000 / rate);
+        let d = stamp_ms - self.phase_ms;
+        (d.rem_euclid(period) <= self.jitter_ms).then(|| d.div_euclid(period))
+    }
+}
+
 /// Checks Observer's output, block by block, against a [`TestSignal`].
 ///
 /// Channel codes map to device channels by position, as in Observer's
@@ -677,13 +730,15 @@ impl TestSignal {
 pub struct SignalCheck {
     seed: u64,
     codes: Vec<String>,
+    timing: Timing,
     /// Blocks checked.
     pub blocks: u64,
     /// Samples compared.
     pub samples: u64,
     /// Samples that differ from the signal.
     pub mismatches: u64,
-    /// Blocks whose timestamp is off the sample grid.
+    /// Blocks whose timestamp is further from the sample grid than the
+    /// timing allows.
     pub off_grid: u64,
     /// Blocks from channel codes not in the list.
     pub unknown_channel: u64,
@@ -695,12 +750,19 @@ impl SignalCheck {
         SignalCheck {
             seed,
             codes: codes.iter().map(|c| (*c).to_owned()).collect(),
+            timing: Timing::default(),
             blocks: 0,
             samples: 0,
             mismatches: 0,
             off_grid: 0,
             unknown_channel: 0,
         }
+    }
+
+    /// The same checker for a simulator run with phase and jitter.
+    pub fn with_timing(mut self, timing: Timing) -> Self {
+        self.timing = timing;
+        self
     }
 
     /// Checks one block; returns the index of the first bad sample, if any.
@@ -722,12 +784,11 @@ impl SignalCheck {
         } else {
             SampleType::Int16
         };
-        if rate == 0 || 1000 % rate != 0 || timestamp_ms % i64::from(1000 / rate) != 0 {
+        let Some(n0) = self.timing.sample_index(timestamp_ms, rate) else {
             self.off_grid += 1;
             return Some(0);
-        }
+        };
         let sig = TestSignal::new(self.seed, rate);
-        let n0 = timestamp_ms / i64::from(1000 / rate);
         let mut first = None;
         for (i, &v) in data.iter().enumerate() {
             self.samples += 1;
@@ -778,6 +839,33 @@ pub fn sin_cycles(p: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn timing_stamps_map_back_to_their_sample() {
+        use super::Timing;
+        let t = Timing {
+            phase_ms: 3,
+            jitter_ms: 2,
+        };
+        assert!(t.validate(250).is_ok());
+        assert!(Timing {
+            phase_ms: 0,
+            jitter_ms: 4
+        }
+        .validate(250)
+        .is_err());
+        let mut late = [0u32; 3];
+        for k in 0..3000i64 {
+            let n = 1_764_000_000_000 / 4 + k * 25;
+            let stamp = t.stamp(n * 4, k);
+            late[(stamp - n * 4 - 3) as usize] += 1;
+            assert_eq!(t.sample_index(stamp, 250), Some(n), "packet {k}");
+        }
+        assert!(late.iter().all(|&c| c > 900), "lateness spread {late:?}");
+        assert_eq!(t.sample_index(1_000_000_006, 250), None, "3 ms late");
+        assert_eq!(Timing::default().sample_index(1_000, 250), Some(250));
+        assert_eq!(Timing::default().sample_index(1_001, 250), None);
+    }
+
     use super::*;
 
     #[test]

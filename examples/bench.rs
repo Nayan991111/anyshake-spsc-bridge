@@ -228,6 +228,7 @@ fn loopback(seconds: usize, speed: f64) -> (f64, u64, u64) {
         realtime_samples: 25,
         seconds,
         start_ms: 0,
+        late_ms: 0,
         synths: (0..6)
             .map(|c| Synth::new(c, 250.0, 100.0, vec![]))
             .collect(),

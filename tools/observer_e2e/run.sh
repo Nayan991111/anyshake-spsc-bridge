@@ -4,6 +4,9 @@
 # realtime and 1 s modes) and serves (SeedLink), the bridge daemon's
 # trigger timing against the scripted events at each UTC minute, and its
 # live PPSD and H/V against the engines run offline on the same samples.
+# The simulator stamps frames as a real Explorer does: off the sample grid
+# (1 ms at 250 SPS) and up to 2 ms late, the firmware's own interval
+# tolerance; every check maps the stamps back to exact samples.
 #
 # Usage: tools/observer_e2e/run.sh [release tag] [target]
 #   defaults: v4.12.0 and linux_amd64 (darwin_arm64_v8a on Apple silicon)
@@ -38,12 +41,14 @@ sed -e 's#"serial:///dev/ttyUSB0?baudrate=57600"#"tcp://127.0.0.1:30100"#' \
 grep -q 'tcp://127.0.0.1:30100' "$cfg" && grep -q "$work/observer.db" "$cfg" \
   || fail "the release's config.json no longer has the expected defaults"
 
+timing=(--phase-ms 1 --jitter-ms 2)
+
 echo "== build"
 cargo build --quiet --release --manifest-path "$repo/Cargo.toml" --bins --examples
 bin="$repo/target/release"
 
 echo "== start simulator and Observer"
-"$bin/examples/explorer_sim" --port 30100 > "$work/sim.log" 2>&1 & pids+=($!); disown $!
+"$bin/examples/explorer_sim" --port 30100 "${timing[@]}" > "$work/sim.log" 2>&1 & pids+=($!); disown $!
 sleep 1
 ( cd "$work" && exec ./obs/observer -config "$cfg" ) > "$work/observer.log" 2>&1 & pids+=($!); disown $!
 for _ in $(seq 60); do
@@ -60,8 +65,8 @@ echo "== Forwarder realtime, SeedLink and the bridge daemon, concurrently"
 now=$(date -u +%s)
 first=$(( (now + 12 + 59) / 60 * 60 ))
 run_s=$(( first + 60 + 8 - now ))
-"$bin/examples/observer_check" --seconds 60 > "$work/fwd.txt" 2>&1 & c1=$!
-"$bin/examples/seedlink_check" --seconds 60 > "$work/sl.txt" 2>&1 & c2=$!
+"$bin/examples/observer_check" --seconds 60 "${timing[@]}" > "$work/fwd.txt" 2>&1 & c1=$!
+"$bin/examples/seedlink_check" --seconds 60 "${timing[@]}" > "$work/sl.txt" 2>&1 & c2=$!
 "$bin/anyshake-spsc-bridge" --channels EHZ,EHE,EHN --ppsd EHZ,ENZ --ppsd-length 60 --ppsd-out "$work/ppsd" \
   --hvsr EHN,EHE,EHZ --hvsr-window 10 --hvsr-windows 3 --hvsr-out "$work/hvsr" \
   > "$work/daemon.txt" 2>&1 & d=$!; pids+=($d)
@@ -72,11 +77,11 @@ tail -8 "$work/fwd.txt"; tail -8 "$work/sl.txt"
 [ $r2 -eq 0 ] || fail "SeedLink samples differ from the signal"
 
 echo "== Forwarder 1 s mode"
-"$bin/examples/observer_check" --normal --seconds 20 > "$work/fwd1s.txt" 2>&1 || { cat "$work/fwd1s.txt"; fail "Forwarder (1 s) samples differ"; }
+"$bin/examples/observer_check" --normal --seconds 20 "${timing[@]}" > "$work/fwd1s.txt" 2>&1 || { cat "$work/fwd1s.txt"; fail "Forwarder (1 s) samples differ"; }
 tail -1 "$work/fwd1s.txt"
 
 echo "== SeedLink wildcard selector (informational)"
-"$bin/examples/seedlink_check" --select "00E??.D" --seconds 10 2>&1 | grep -E "records|PASS|FAIL" || true
+"$bin/examples/seedlink_check" --select "00E??.D" --seconds 10 "${timing[@]}" 2>&1 | grep -E "records|PASS|FAIL" || true
 
 echo "== daemon triggers (waiting for $run_s s in total)"
 sleep $(( run_s > 90 ? run_s - 90 : 0 ))
@@ -100,8 +105,8 @@ awk '
     exit bad
   }' "$work/daemon.txt" || fail "trigger timing"
 echo "== daemon PPSD (60 s windows) against the offline engine"
-"$bin/examples/ppsd_check" --dir "$work/ppsd" --length 60 | tail -6 || fail "live PPSD differs from the offline engine"
+"$bin/examples/ppsd_check" --dir "$work/ppsd" --length 60 "${timing[@]}" | tail -6 || fail "live PPSD differs from the offline engine"
 echo "== daemon H/V (10 s windows, triggered windows rejected) against the engine"
-"$bin/examples/hvsr_check" --dir "$work/hvsr" | tail -6 || fail "live H/V differs from the engine"
+"$bin/examples/hvsr_check" --dir "$work/hvsr" "${timing[@]}" | tail -6 || fail "live H/V differs from the engine"
 grep -q "^hvsr .*rejected=[1-9]" "$work/daemon.txt" || fail "no H/V window was rejected around the scripted events"
 echo "observer_e2e: PASS (Observer $tag $target, binary $got)"

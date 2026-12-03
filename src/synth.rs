@@ -129,6 +129,10 @@ pub struct MockStation {
     pub seconds: usize,
     /// Timestamp of the first sample, Unix ms.
     pub start_ms: i64,
+    /// Each packet is stamped up to this many ms late, a deterministic
+    /// function of the packet number, as a real device's clock reads are
+    /// (see [`crate::explorer::Timing`]); 0 stamps exactly.
+    pub late_ms: i64,
     /// Per-channel generators (same order as `channels`).
     pub synths: Vec<Synth>,
     /// Packet indices (in the active mode) to skip entirely (data gaps).
@@ -170,7 +174,12 @@ impl MockStation {
         let period_ms = 1000.0 * samples as f64 / f64::from(self.sample_rate);
         for p in 0..packets {
             buf.clear();
-            let ts = self.start_ms + (p as f64 * period_ms).round() as i64;
+            let grid = self.start_ms + (p as f64 * period_ms).round() as i64;
+            let ts = crate::explorer::Timing {
+                phase_ms: 0,
+                jitter_ms: self.late_ms,
+            }
+            .stamp(grid, p as i64);
             for (c, code) in self.channels.iter().enumerate() {
                 self.synths[c].fill(&mut data);
                 let h = Header {
@@ -237,6 +246,7 @@ mod tests {
                 realtime_samples: 25,
                 seconds: 1,
                 start_ms: 0,
+                late_ms: 0,
                 synths: vec![Synth::new(1, 250.0, 10.0, vec![])],
                 skip_packets: vec![],
                 corrupt_packets: vec![],

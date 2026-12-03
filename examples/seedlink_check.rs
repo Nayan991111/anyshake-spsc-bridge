@@ -4,7 +4,7 @@
 //! ```text
 //! cargo run --release --example seedlink_check -- [--addr 127.0.0.1:18000]
 //!     [--station SHAKE] [--network AS] [--select 00EHZ.D,00EHE.D,...]
-//!     [--seed 1] [--seconds 60] [--raw FILE]
+//!     [--seed 1] [--seconds 60] [--raw FILE] [--phase-ms 0] [--jitter-ms 0]
 //! ```
 //!
 //! Speaks SeedLink 3 (`STATION`, `SELECT`, `DATA`, `END`) and decodes each
@@ -14,7 +14,7 @@
 //! decoding can be cross-checked with ObsPy.
 
 use anyshake_spsc_bridge::continuity::{Continuity, ContinuityTracker};
-use anyshake_spsc_bridge::explorer::SignalCheck;
+use anyshake_spsc_bridge::explorer::{SignalCheck, Timing};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -142,6 +142,7 @@ fn main() {
     let mut seed = 1u64;
     let mut seconds = 60u64;
     let mut raw: Option<String> = None;
+    let mut timing = Timing::default();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let v = args.next().unwrap_or_default();
@@ -153,8 +154,10 @@ fn main() {
             "--seed" => seed = v.parse().expect("--seed"),
             "--seconds" => seconds = v.parse().expect("--seconds"),
             "--raw" => raw = Some(v),
+            "--phase-ms" => timing.phase_ms = v.parse().expect("--phase-ms"),
+            "--jitter-ms" => timing.jitter_ms = v.parse().expect("--jitter-ms"),
             _ => {
-                eprintln!("usage: seedlink_check [--addr A] [--station S] [--network N] [--select L] [--seed N] [--seconds S] [--raw FILE]");
+                eprintln!("usage: seedlink_check [--addr A] [--station S] [--network N] [--select L] [--seed N] [--seconds S] [--raw FILE] [--phase-ms MS] [--jitter-ms MS]");
                 std::process::exit(2);
             }
         }
@@ -184,7 +187,7 @@ fn main() {
     command("END", false);
 
     let codes = ["EHZ", "EHE", "EHN", "ENZ", "ENE", "ENN"];
-    let mut check = SignalCheck::new(seed, &codes);
+    let mut check = SignalCheck::new(seed, &codes).with_timing(timing);
     let mut cont: BTreeMap<String, ContinuityTracker> = BTreeMap::new();
     let mut raw_out = raw.map(|p| std::fs::File::create(p).expect("--raw file"));
     let (mut records, mut undecodable, mut reported) = (0u64, BTreeMap::new(), 0);

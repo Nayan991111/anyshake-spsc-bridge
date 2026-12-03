@@ -552,6 +552,9 @@ pub struct HvsrReport {
     pub window_s: f64,
     /// Complete windows rejected because a trigger was open during them.
     pub rejected: usize,
+    /// Complete windows dropped because their H/V was not finite and
+    /// positive everywhere (a dead or constant channel).
+    pub degenerate: usize,
     /// Centre frequencies.
     pub frequencies: Vec<f64>,
     /// Curve statistics.
@@ -563,25 +566,81 @@ pub struct HvsrReport {
 
 #[derive(Debug, Default)]
 struct Component {
-    /// Window being filled and whether it began on its first sample.
-    window: Option<i64>,
+    /// Window being filled (index, start time in Unix ms), if it began on
+    /// its first sample.
+    window: Option<(i64, i64)>,
     buf: Vec<f64>,
     next: Option<i64>,
     transient: bool,
 }
 
-/// One component's finished window: samples and whether a transient was
-/// marked in it.
-type Done = (Vec<f64>, bool);
+/// One component's finished window: samples, whether a transient was
+/// marked in it, and its start time in Unix ms.
+type Done = (Vec<f64>, bool, i64);
+
+/// Recent block start times kept to give the components of one packet the
+/// same sample index.
+const TIMELINE_BLOCKS: usize = 256;
+
+/// The sample timeline shared by the three components.
+///
+/// Observer stamps a packet with the time of its first sample, truncated to
+/// milliseconds and not on any sample grid: the device clock in GNSS mode
+/// (with read jitter), an NTP-slewed sample count otherwise. Sample indices
+/// are therefore counted, not derived from the clock: a block that starts
+/// where the previous one ended, within the 1 ms truncation or half a sample
+/// (the rule of [`crate::continuity`]), continues the count; otherwise the count jumps by the time
+/// difference rounded to whole samples, which breaks the windows of every
+/// component it spans. Observer sends every channel of a packet with the
+/// same timestamp, so the components share indices exactly.
+#[derive(Debug, Default)]
+struct Timeline {
+    recent: std::collections::VecDeque<(i64, i64)>,
+    /// Latest block: start time, first sample index, length.
+    head: Option<(i64, i64, usize)>,
+}
+
+impl Timeline {
+    fn index(&mut self, t0_ms: i64, len: usize, fs: u32) -> i64 {
+        if let Some(&(_, i)) = self.recent.iter().rev().find(|(t, _)| *t == t0_ms) {
+            return i;
+        }
+        let idx = match self.head {
+            None => 0,
+            Some((ht, hi, hl)) => {
+                let fs_i = i128::from(fs);
+                // Offset from the predicted start in ms * fs; one sample is 1000.
+                let delta = i128::from(t0_ms) * fs_i - (i128::from(ht) * fs_i + 1000 * hl as i128);
+                let jump = if delta.abs() < fs_i || delta.abs() <= 500 {
+                    0
+                } else {
+                    let r = (delta.abs() + 500) / 1000;
+                    (if delta < 0 { -r } else { r }) as i64
+                };
+                hi + hl as i64 + jump
+            }
+        };
+        if self.recent.len() == TIMELINE_BLOCKS {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((t0_ms, idx));
+        if self.head.map_or(true, |(_, hi, _)| idx >= hi) {
+            self.head = Some((t0_ms, idx, len));
+        }
+        idx
+    }
+}
 
 /// Live H/V over three components (north, east, vertical).
 ///
-/// Windows are `window_s` long, contiguous and aligned to absolute sample
-/// time (window k holds samples k n .. (k + 1) n - 1 since the epoch), so
-/// the three components cut identical windows without coordination. A
-/// window is used only if all three components delivered it complete and
-/// without a gap; it is rejected, as SESAME's anti-triggering requires, if
-/// any block in it was marked transient (a trigger open).
+/// Windows are `window_s` long and contiguous on the sample count shared by
+/// the three components (see the private `Timeline`), starting at the first sample
+/// received, so the components cut identical windows without coordination.
+/// A window is used only if all three components delivered it complete and
+/// without a gap. It is rejected, as SESAME's anti-triggering requires, if
+/// any block in it was marked transient (a trigger open), and counted as
+/// degenerate if its H/V is not finite and positive at every frequency (a
+/// dead or constant channel).
 #[derive(Debug)]
 pub struct HvsrStream {
     cfg: HvsrLiveConfig,
@@ -589,12 +648,13 @@ pub struct HvsrStream {
     n: usize,
     engine: Option<Hvsr>,
     comps: [Component; 3],
-    /// Windows completed by some components: per component its samples and
-    /// whether it saw a transient.
+    timeline: Timeline,
+    /// Windows completed by some components.
     pending: std::collections::BTreeMap<i64, [Option<Done>; 3]>,
     curves: Vec<Vec<f64>>,
     starts: Vec<i64>,
     rejected: usize,
+    degenerate: usize,
 }
 
 impl HvsrStream {
@@ -609,10 +669,12 @@ impl HvsrStream {
             n: 0,
             engine: None,
             comps: Default::default(),
+            timeline: Timeline::default(),
             pending: Default::default(),
             curves: Vec::new(),
             starts: Vec::new(),
             rejected: 0,
+            degenerate: 0,
         })
     }
 
@@ -628,10 +690,12 @@ impl HvsrStream {
         self.fs = fs;
         self.n = n;
         self.comps = Default::default();
+        self.timeline = Timeline::default();
         self.pending.clear();
         self.curves.clear();
         self.starts.clear();
         self.rejected = 0;
+        self.degenerate = 0;
         Ok(())
     }
 
@@ -646,16 +710,16 @@ impl HvsrStream {
         transient: bool,
     ) -> Result<Option<HvsrReport>, String> {
         assert!(comp < 3);
+        if fs == 0 {
+            return Err("sample rate 0".into());
+        }
         if fs != self.fs {
             self.restart(fs)?;
         }
-        let num = i128::from(t0_ms) * i128::from(fs);
-        if num % 1000 != 0 {
-            return Err(format!(
-                "block time {t0_ms} ms is not on the {fs} SPS sample grid"
-            ));
+        if data.is_empty() {
+            return Ok(None);
         }
-        let s0 = (num / 1000) as i64;
+        let s0 = self.timeline.index(t0_ms, data.len(), fs);
         let n = self.n as i64;
         let mut done = Vec::new();
         {
@@ -667,32 +731,39 @@ impl HvsrStream {
                 }
                 c.next = Some(s + 1);
                 if s.rem_euclid(n) == 0 {
-                    c.window = Some(s.div_euclid(n));
+                    let start = t0_ms + (i as f64 * 1000.0 / f64::from(fs)).round() as i64;
+                    c.window = Some((s.div_euclid(n), start));
                     c.buf.clear();
                     c.transient = false;
                 }
-                let Some(w) = c.window else { continue };
+                let Some((w, start)) = c.window else { continue };
                 c.buf.push(f64::from(v));
                 c.transient |= transient;
                 if c.buf.len() == self.n {
-                    done.push((w, std::mem::take(&mut c.buf), c.transient));
+                    done.push((w, (std::mem::take(&mut c.buf), c.transient, start)));
                     c.window = None;
                 }
             }
         }
         let mut report = None;
-        for (w, buf, tr) in done {
+        for (w, finished) in done {
             let slot = self.pending.entry(w).or_default();
-            slot[comp] = Some((buf, tr));
+            slot[comp] = Some(finished);
             if slot.iter().all(Option::is_some) {
                 let [a, b, c] = self.pending.remove(&w).expect("present");
-                let ((ns, t1), (ew, t2), (vt, t3)) = (a.unwrap(), b.unwrap(), c.unwrap());
+                let ((ns, t1, start), (ew, t2, _), (vt, t3, _)) =
+                    (a.unwrap(), b.unwrap(), c.unwrap());
                 if t1 || t2 || t3 {
                     self.rejected += 1;
                 } else {
                     let engine = self.engine.as_mut().expect("set with fs");
-                    self.curves.push(engine.window_curve(&ns, &ew, &vt));
-                    self.starts.push(w * n * 1000 / i64::from(fs));
+                    let curve = engine.window_curve(&ns, &ew, &vt);
+                    if curve.iter().all(|v| v.is_finite() && *v > 0.0) {
+                        self.curves.push(curve);
+                        self.starts.push(start);
+                    } else {
+                        self.degenerate += 1;
+                    }
                 }
                 if self.curves.len() == self.cfg.windows_per_report {
                     report = Some(self.report());
@@ -716,6 +787,7 @@ impl HvsrStream {
             window_starts_ms: self.starts.clone(),
             window_s: self.cfg.window_s,
             rejected: self.rejected,
+            degenerate: self.degenerate,
             frequencies: f,
             stats,
             sesame,
@@ -723,6 +795,7 @@ impl HvsrStream {
         self.curves.clear();
         self.starts.clear();
         self.rejected = 0;
+        self.degenerate = 0;
         r
     }
 }
@@ -1002,12 +1075,12 @@ mod tests {
         [c(1), c(2), c(3)]
     }
 
-    /// Streams `x` (starting at sample `n0`) in 100 ms blocks, components
-    /// interleaved, with `skip(comp, block)` dropping a block and
-    /// `transient(block)` marking one.
+    /// Streams `x` in 100 ms blocks (block `b` holds samples `10 b ..`),
+    /// components interleaved, block `b` stamped `time(b)`, with
+    /// `skip(comp, b)` dropping a block and `transient(b)` marking one.
     fn stream(
         x: &[Vec<i32>; 3],
-        n0: i64,
+        time: impl Fn(usize) -> i64,
         skip: impl Fn(usize, usize) -> bool,
         transient: impl Fn(usize) -> bool,
     ) -> Vec<HvsrReport> {
@@ -1018,9 +1091,8 @@ mod tests {
                 if skip(comp, b) {
                     continue;
                 }
-                let t0 = (n0 + k as i64) * 10;
                 if let Some(r) = st
-                    .push(comp, t0, 100, &xc[k..k + 10], transient(b))
+                    .push(comp, time(b), 100, &xc[k..k + 10], transient(b))
                     .unwrap()
                 {
                     out.push(r);
@@ -1030,21 +1102,13 @@ mod tests {
         out
     }
 
-    #[test]
-    fn live_windows_equal_direct_computation_on_aligned_windows() {
-        // Start 7.3 s into a window: the partial first window is skipped.
-        let n0 = 1_000_000 * 2000 + 730;
-        let x = signal(n0, 2000 * 5);
-        let reports = stream(&x, n0, |_, _| false, |_| false);
-        assert_eq!(reports.len(), 1);
-        let r = &reports[0];
-        let first_window = n0.div_euclid(2000) + 1;
-        assert_eq!(r.first_ms, first_window * 2000 * 10);
-        assert_eq!(r.last_ms, (first_window + 2) * 2000 * 10);
+    /// The curves of the 2000-sample windows starting at the given sample
+    /// offsets into `x`.
+    fn direct(x: &[Vec<i32>; 3], offsets: &[usize]) -> Vec<Vec<f64>> {
         let mut eng = Hvsr::new(100.0, 2000, &live_cfg().hvsr).unwrap();
-        let curves: Vec<Vec<f64>> = (0..3)
-            .map(|k| {
-                let a = ((first_window + k) * 2000 - n0) as usize;
+        offsets
+            .iter()
+            .map(|&a| {
                 let w = |c: usize| {
                     x[c][a..a + 2000]
                         .iter()
@@ -1053,36 +1117,97 @@ mod tests {
                 };
                 eng.window_curve(&w(0), &w(1), &w(2))
             })
-            .collect();
+            .collect()
+    }
+
+    /// A device clock: off the 10 ms grid by 3 ms, with read jitter of up to
+    /// 2 ms either way, as Observer passes it on in GNSS mode.
+    fn device_clock(b: usize) -> i64 {
+        let jitter = [0, 1, -2, 2, -1, 1, 0, -1][b % 8];
+        1_764_000_000_003 + b as i64 * 100 + jitter
+    }
+
+    #[test]
+    fn live_windows_equal_direct_computation_on_an_off_grid_jittered_clock() {
+        let x = signal(4_321, 2000 * 3);
+        let reports = stream(&x, device_clock, |_, _| false, |_| false);
+        assert_eq!(reports.len(), 1);
+        let r = &reports[0];
+        let starts: Vec<i64> = (0..3).map(|k| device_clock(200 * k)).collect();
+        assert_eq!(
+            r.window_starts_ms, starts,
+            "each window starts on its first block"
+        );
+        assert_eq!((r.first_ms, r.last_ms), (starts[0], starts[2]));
+        let curves = direct(&x, &[0, 2000, 4000]);
         assert_eq!(r.stats, HvsrStats::new(&r.frequencies, &curves));
-        assert_eq!(r.rejected, 0);
+        assert_eq!((r.rejected, r.degenerate), (0, 0));
+    }
+
+    #[test]
+    fn an_ntp_slewed_clock_never_splits_the_sample_count() {
+        // 100 ppm fast (Observer's slew bound), truncated to whole ms: block
+        // starts drift by 10 ms per 100 s yet stay contiguous one to the next.
+        let base = 1_764_000_000_000.0f64;
+        let clock = |b: usize| (base + b as f64 * 100.0 * (1.0 + 1e-4)).floor() as i64;
+        let x = signal(77, 2000 * 6);
+        let reports = stream(&x, clock, |_, _| false, |_| false);
+        assert_eq!(reports.len(), 2);
+        let curves = direct(&x, &[6000, 8000, 10000]);
+        assert_eq!(
+            reports[1].stats,
+            HvsrStats::new(&reports[1].frequencies, &curves)
+        );
     }
 
     #[test]
     fn a_gap_in_one_component_drops_only_that_window() {
-        let n0 = 500 * 2000;
-        let x = signal(n0, 2000 * 4);
+        let x = signal(500 * 2000, 2000 * 4);
         // Block 250 (25 s, inside window 1) missing on the east component.
-        let reports = stream(&x, n0, |comp, b| comp == 1 && b == 250, |_| false);
+        let reports = stream(&x, device_clock, |comp, b| comp == 1 && b == 250, |_| false);
         assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].first_ms, n0 * 10);
-        assert_eq!(reports[0].last_ms, (n0 + 3 * 2000) * 10, "windows 0, 2, 3");
+        let want: Vec<i64> = [0, 2, 3].iter().map(|&k| device_clock(200 * k)).collect();
+        assert_eq!(reports[0].window_starts_ms, want, "windows 0, 2, 3");
+    }
+
+    #[test]
+    fn a_time_jump_on_all_components_breaks_the_window_it_falls_in() {
+        // Block 250 lost on every component: the next stamp is 200 ms after
+        // block 249, so the count jumps by the 10 lost samples. Window 1 is
+        // lost and the later windows stay on their true samples.
+        let x = signal(9_000, 2000 * 4);
+        let reports = stream(&x, device_clock, |_, b| b == 250, |_| false);
+        assert_eq!(reports.len(), 1);
+        let r = &reports[0];
+        assert_eq!(r.window_starts_ms[0], device_clock(0));
+        let curves = direct(&x, &[0, 4000, 6000]);
+        assert_eq!(r.stats, HvsrStats::new(&r.frequencies, &curves));
     }
 
     #[test]
     fn windows_with_a_trigger_open_are_rejected() {
-        let n0 = 500 * 2000;
-        let x = signal(n0, 2000 * 5);
-        let reports = stream(&x, n0, |_, _| false, |b| b == 410);
+        let x = signal(500 * 2000, 2000 * 5);
+        let reports = stream(&x, device_clock, |_, _| false, |b| b == 410);
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].rejected, 1);
-        assert_eq!(reports[0].last_ms, (n0 + 3 * 2000) * 10, "windows 0, 1, 3");
+        assert_eq!(reports[0].last_ms, device_clock(600), "windows 0, 1, 3");
     }
 
     #[test]
-    fn off_grid_block_time_is_an_error() {
-        let mut st = HvsrStream::new(&live_cfg()).unwrap();
-        assert!(st.push(0, 1005, 100, &[1, 2], false).is_err());
+    fn a_dead_vertical_is_counted_and_kept_out_of_the_statistics() {
+        let mut x = signal(123, 2000 * 4);
+        x[2][2000..4000].iter_mut().for_each(|v| *v = 0);
+        let reports = stream(&x, device_clock, |_, _| false, |_| false);
+        assert_eq!(reports.len(), 1);
+        let r = &reports[0];
+        assert_eq!(r.degenerate, 1);
+        let curves = direct(&x, &[0, 4000, 6000]);
+        assert_eq!(r.stats, HvsrStats::new(&r.frequencies, &curves));
+        assert!(r.stats.mean.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn a_window_that_is_not_whole_samples_is_an_error() {
         assert!(HvsrStream::new(&HvsrLiveConfig {
             window_s: 20.005,
             ..live_cfg()
@@ -1090,6 +1215,10 @@ mod tests {
         .unwrap()
         .push(0, 0, 100, &[1], false)
         .is_err());
+        assert!(HvsrStream::new(&live_cfg())
+            .unwrap()
+            .push(0, 0, 0, &[1], false)
+            .is_err());
     }
 
     #[test]

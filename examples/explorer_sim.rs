@@ -6,8 +6,10 @@
 //! ```text
 //! cargo run --release --example explorer_sim -- [--port 30100] [--bind 127.0.0.1]
 //!     [--sensors both|geophone|accelerometer] [--rate 250] [--interval 100]
-//!     [--ntp] [--seed 1] [--drop-every N] [--corrupt-every N] [--seconds S]
+//!     [--ntp] [--seed 1] [--phase-ms 0] [--jitter-ms 0]
+//!     [--drop-every N] [--corrupt-every N] [--seconds S]
 //! cargo run --release --example explorer_sim -- --verify FILE [--seed 1]
+//!     [--phase-ms 0] [--jitter-ms 0]
 //! ```
 //!
 //! Frames are byte-identical to the firmware's (`tests/explorer_firmware.rs`).
@@ -15,7 +17,10 @@
 //! standing in for GNSS time, and each frame is sent once its last sample
 //! is due, with the measured send delay in variable slot 5 as the firmware
 //! reports it. `--ntp` sends a free-running clock instead, so Observer
-//! timestamps by NTP. Samples come from [`TestSignal`], a pure function of
+//! timestamps by NTP. `--phase-ms` and `--jitter-ms` stamp each frame off
+//! the sample grid and up to that much late, as a real device does
+//! ([`Timing`]); the checks take the same two flags. Samples come from
+//! [`TestSignal`], a pure function of
 //! (seed, channel, absolute sample index), so any copy of the data can be
 //! checked exactly; `--verify` does that for decoded `data` lines.
 //! The device id reads `53494D31` ("SIM1") in Observer, so simulated data
@@ -23,7 +28,7 @@
 
 use anyshake_spsc_bridge::explorer::{
     encode_frame, packet_delay_word, DeviceConfig, GnssStatus, SampleType, Sensors, TestSignal,
-    Variables,
+    Timing, Variables,
 };
 use std::io::{self, Write};
 use std::net::{TcpListener, TcpStream};
@@ -41,14 +46,16 @@ struct Opts {
     corrupt_every: u64,
     seconds: Option<u64>,
     verify: Option<String>,
+    timing: Timing,
 }
 
 fn usage() -> ! {
     eprintln!(
         "usage: explorer_sim [--port P] [--bind ADDR] [--sensors both|geophone|accelerometer]\n\
          \x20                   [--rate SPS] [--interval MS] [--ntp] [--seed N]\n\
+         \x20                   [--phase-ms MS] [--jitter-ms MS]\n\
          \x20                   [--drop-every N] [--corrupt-every N] [--seconds S]\n\
-         \x20      explorer_sim --verify FILE [--seed N]"
+         \x20      explorer_sim --verify FILE [--seed N] [--phase-ms MS] [--jitter-ms MS]"
     );
     std::process::exit(2)
 }
@@ -66,6 +73,7 @@ fn parse() -> Opts {
         corrupt_every: 0,
         seconds: None,
         verify: None,
+        timing: Timing::default(),
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -93,6 +101,8 @@ fn parse() -> Opts {
             "--corrupt-every" => o.corrupt_every = num(&v),
             "--seconds" => o.seconds = Some(num(&v)),
             "--verify" => o.verify = Some(v),
+            "--phase-ms" => o.timing.phase_ms = v.parse().unwrap_or_else(|_| usage()),
+            "--jitter-ms" => o.timing.jitter_ms = v.parse().unwrap_or_else(|_| usage()),
             _ => usage(),
         }
     }
@@ -164,12 +174,13 @@ fn serve(mut s: TcpStream, o: &Opts, cfg: &DeviceConfig, started: Instant) -> io
         if deadline.is_some_and(|d| Instant::now() >= d) {
             break;
         }
-        let ts = first_ts + k * iv;
-        // All samples of [ts, ts + interval) exist at ts + interval.
-        sleep_until_us((ts + offset + iv) * 1000);
+        let grid = first_ts + k * iv;
+        // All samples of [grid, grid + interval) exist at grid + interval.
+        sleep_until_us((grid + offset + iv) * 1000);
         for (id, t, b) in bufs.iter_mut() {
-            sig.fill(*id, *t, ts / period, b);
+            sig.fill(*id, *t, grid / period, b);
         }
+        let ts = o.timing.stamp(grid, k);
         let k1 = k as u64 + 1;
         if o.drop_every > 0 && k1 % o.drop_every == 0 {
             st.dropped += 1;
@@ -199,7 +210,7 @@ fn serve(mut s: TcpStream, o: &Opts, cfg: &DeviceConfig, started: Instant) -> io
 
 /// Checks `data <channel> <type> <timestamp_ms> <rate> <values...>` lines
 /// (as written by `tools/observer_v3`) against the test signal.
-fn verify(path: &str, seed: u64) -> ! {
+fn verify(path: &str, seed: u64, timing: Timing) -> ! {
     let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
         eprintln!("{path}: {e}");
         std::process::exit(2)
@@ -216,16 +227,15 @@ fn verify(path: &str, seed: u64) -> ! {
         let ts: i64 = f[3].parse().expect("timestamp");
         let rate: u32 = f[4].parse().expect("rate");
         let sig = TestSignal::new(seed, rate);
-        let period = i64::from(1000 / rate);
         lines += 1;
-        if ts % period != 0 {
+        let Some(n0) = timing.sample_index(ts, rate) else {
             bad += 1;
-            eprintln!("timestamp {ts} is not on the {period} ms sample grid");
+            eprintln!("timestamp {ts} is further from the sample grid than {timing:?} allows");
             continue;
-        }
+        };
         for (i, v) in f[5..].iter().enumerate() {
             let got: i32 = v.parse().expect("sample");
-            let want = sig.value(id, t, ts / period + i as i64);
+            let want = sig.value(id, t, n0 + i as i64);
             samples += 1;
             if got != want {
                 bad += 1;
@@ -242,7 +252,7 @@ fn verify(path: &str, seed: u64) -> ! {
 fn main() {
     let o = parse();
     if let Some(p) = &o.verify {
-        verify(p, o.seed);
+        verify(p, o.seed, o.timing);
     }
     let cfg = DeviceConfig::firmware(o.sensors, o.rate, o.interval, o.gnss);
     if let Err(e) = cfg.word() {
@@ -253,19 +263,25 @@ fn main() {
         eprintln!("explorer_sim: the interval must hold a whole number of samples");
         std::process::exit(2);
     }
+    if let Err(e) = o.timing.validate(o.rate) {
+        eprintln!("explorer_sim: {e}");
+        std::process::exit(2);
+    }
     let listener = TcpListener::bind((o.bind.as_str(), o.port)).unwrap_or_else(|e| {
         eprintln!("explorer_sim: cannot listen on {}:{}: {e}", o.bind, o.port);
         std::process::exit(1)
     });
     eprintln!(
-        "explorer_sim: listening on {}:{}; {:?} at {} SPS, {} ms frames, {} time, seed {}",
+        "explorer_sim: listening on {}:{}; {:?} at {} SPS, {} ms frames, {} time, seed {}, stamps +{} ms and up to {} ms late",
         o.bind,
         o.port,
         o.sensors,
         o.rate,
         o.interval,
         if o.gnss { "GNSS (system UTC)" } else { "NTP" },
-        o.seed
+        o.seed,
+        o.timing.phase_ms,
+        o.timing.jitter_ms
     );
     let started = Instant::now();
     for conn in listener.incoming() {
