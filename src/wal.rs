@@ -577,6 +577,48 @@ impl<S: Storage> Wal<S> {
     }
 }
 
+/// Creates a new log file at `path` (an existing file is an error), formats
+/// it and makes it durable: the file's contents, then its directory entry,
+/// so a power cut cannot make a log that has accepted records disappear.
+#[cfg(unix)]
+pub fn create_file(
+    path: &std::path::Path,
+    capacity: u64,
+) -> io::Result<(Wal<std::fs::File>, Recovery)> {
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    let w = Wal::create(f, capacity)?;
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => std::path::Path::new("."),
+    };
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(w)
+}
+
+/// Opens an existing log file at `path`; its length must be `capacity`.
+#[cfg(unix)]
+pub fn open_file(
+    path: &std::path::Path,
+    capacity: u64,
+) -> io::Result<(Wal<std::fs::File>, Recovery)> {
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let len = f.metadata()?.len();
+    if len != capacity {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("WAL file is {len} bytes, expected {capacity}"),
+        ));
+    }
+    Wal::open(f, capacity)
+}
+
 fn w_recovery(head: Cursor, tail: Cursor, generation: u32) -> Recovery {
     Recovery {
         first_seq: head.seq,
@@ -721,27 +763,21 @@ mod tests {
     #[test]
     fn a_real_file_round_trips() {
         let path = std::env::temp_dir().join(format!("wal-test-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
         let cap = 64 * 1024;
-        let f = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-            .unwrap();
-        let (mut w, _) = Wal::create(f, cap).unwrap();
+        let (mut w, _) = create_file(&path, cap).unwrap();
+        assert!(
+            create_file(&path, cap).is_err(),
+            "an existing log is never overwritten"
+        );
         for i in 0..500u32 {
             w.append(&i.to_le_bytes()).unwrap();
         }
         w.sync().unwrap();
         drop(w);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), cap);
-        let f = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .unwrap();
-        let (w, r) = Wal::open(f, cap).unwrap();
+        assert!(open_file(&path, cap * 2).is_err(), "capacity mismatch");
+        let (w, r) = open_file(&path, cap).unwrap();
         assert_eq!((r.first_seq, r.next_seq), (1, 501));
         let got: Vec<u32> = all(&w)
             .iter()
