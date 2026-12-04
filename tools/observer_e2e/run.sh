@@ -96,7 +96,7 @@ sleep 15
 kill -9 "$s1" 2>/dev/null || true
 wait "$s1" 2>/dev/null || true
 sleep 20
-sink & s2=$!; pids+=($s2)
+sink & s2=$!; pids+=($s2); disown "$s2"
 r1=0; wait $c1 || r1=$?
 r2=0; wait $c2 || r2=$?
 tail -8 "$work/fwd.txt"; tail -8 "$work/sl.txt"

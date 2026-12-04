@@ -354,10 +354,17 @@ fn a_stalled_link_that_outlives_a_deep_eviction_resumes_without_a_reconnect() {
         sp.stats().connects == 1
     });
     relay.pause(true);
+    let w = std::time::Instant::now();
     offer(&sp, 0..20_000, Duration::ZERO);
-    wait_for("the writer", Duration::from_secs(20), || {
+    // A generous guard: the cost of a full log is checked exactly by the
+    // WAL's sync-count test; this one only needs the overrun to finish.
+    wait_for("the writer", Duration::from_secs(120), || {
         sp.stats().appended == 20_000
     });
+    eprintln!(
+        "stall test: 20 000 appends to a full 64 KiB log in {:?}",
+        w.elapsed()
+    );
     let t = std::time::Instant::now();
     relay.pause(false);
     wait_for("delivery", Duration::from_secs(5), || {
