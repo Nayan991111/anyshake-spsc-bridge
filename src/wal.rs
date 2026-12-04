@@ -48,7 +48,10 @@
 //! records stay intact until a checkpoint naming a later head has been
 //! synced, because recovery starts from that checkpoint. When the log is full
 //! the oldest records are evicted, the eviction is checkpointed and synced
-//! before their bytes are reused, and the loss is counted.
+//! before their bytes are reused, and the loss is counted. Eviction frees an
+//! eighth of the data region beyond the record being placed, so a log that
+//! stays full pays for one synced checkpoint per eighth of its size written,
+//! not one per record: on macOS a sync is a full device flush.
 
 use std::io;
 
@@ -210,6 +213,12 @@ fn fresh_id() -> u64 {
 /// region, rounded down to 8 bytes.
 fn max_record(cap: u64) -> u64 {
     ((cap - HEADER_LEN) / 4) & !7
+}
+
+/// Extra space eviction frees beyond the record being placed. With the
+/// largest record a quarter of the data region, both fit in an empty log.
+fn evict_slab(cap: u64) -> u64 {
+    ((cap - HEADER_LEN) / 8) & !7
 }
 
 /// The write-ahead log.
@@ -512,7 +521,8 @@ impl<S: Storage> Wal<S> {
             self.checkpoint()?;
         }
         if self.place(need).is_none() {
-            while self.place(need).is_none() {
+            let room = need + evict_slab(self.cap);
+            while self.place(room).is_none() && self.head.seq != self.tail.seq {
                 self.evict_oldest()?;
             }
             self.s.sync()?;
@@ -777,12 +787,61 @@ mod tests {
         for i in 0..100u64 {
             w.append(&[i as u8; 100]).unwrap();
         }
-        // 4096 data bytes hold 32 records of 128 bytes: 68 evicted.
-        assert_eq!(w.dropped(), 68);
-        assert_eq!(w.head().seq, 69);
+        // 4096 data bytes hold 32 records of 128 bytes. Each eviction frees
+        // room for the record and a 512-byte slab (5 records), so 27 to 32
+        // records remain, and every record not kept was counted.
+        let kept = 100 - w.dropped();
+        assert!((27..=32).contains(&kept), "{kept} kept");
+        assert_eq!(w.head().seq, w.dropped() + 1);
         let (w2, r) = Wal::open(w.into_storage(), cap).unwrap();
-        assert_eq!((r.first_seq, r.next_seq), (69, 101));
-        assert_eq!(all(&w2).len(), 32);
+        assert_eq!((r.first_seq, r.next_seq), (101 - kept, 101));
+        let got = all(&w2);
+        assert_eq!(got.len() as u64, kept);
+        assert!(got
+            .iter()
+            .zip(101 - kept..)
+            .all(|(p, i)| p == &vec![(i - 1) as u8; 100]));
+    }
+
+    /// Counts device syncs.
+    struct Counting(Mem, u64);
+
+    impl Storage for Counting {
+        fn read_at(&self, buf: &mut [u8], off: u64) -> io::Result<()> {
+            self.0.read_at(buf, off)
+        }
+        fn write_at(&mut self, buf: &[u8], off: u64) -> io::Result<()> {
+            self.0.write_at(buf, off)
+        }
+        fn sync(&mut self) -> io::Result<()> {
+            self.1 += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_log_that_stays_full_syncs_once_per_slab_not_once_per_record() {
+        // On macOS each sync is a full device flush of several milliseconds;
+        // two per record capped a full log at a few hundred records a second.
+        let cap = 64 * 1024;
+        let (mut w, _) = Wal::create(Counting(Mem(vec![0; cap as usize]), 0), cap).unwrap();
+        let before = w.storage().1;
+        let n = 20_000u64;
+        for i in 0..n {
+            w.append(&[i as u8; 100]).unwrap();
+        }
+        let syncs = w.storage().1 - before;
+        // 61 440 data bytes hold 480 records of 128 bytes; a slab is 7 680
+        // bytes, 60 records, so a round of eviction serves at least 60
+        // appends and costs two syncs (the data, then the checkpoint).
+        let rounds = (n - 480) / 60 + 1;
+        assert!(w.dropped() > 0);
+        assert!(syncs <= 2 * rounds, "{syncs} syncs for {n} appends");
+        // And at least one checkpointed eviction per lap of the log.
+        assert!(
+            syncs >= 2 * ((n - 480) / 480),
+            "{syncs}: eviction must still checkpoint"
+        );
     }
 
     #[test]
