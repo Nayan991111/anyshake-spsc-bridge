@@ -38,4 +38,5 @@ pub mod ring;
 pub mod spectral;
 pub mod synth;
 pub mod trigger;
+pub mod uplink;
 pub mod wal;

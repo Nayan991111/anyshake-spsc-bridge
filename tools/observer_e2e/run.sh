@@ -7,10 +7,13 @@
 # The simulator stamps frames as a real Explorer does: off the sample grid
 # (1 ms at 250 SPS) and up to 2 ms late, the firmware's own interval
 # tolerance; every check maps the stamps back to exact samples.
+# The daemon also logs every block to its write-ahead log and delivers it to
+# a sink that is killed (SIGKILL) for 20 s mid-run and restarted; the sink
+# must end up with exactly the stream the daemon logged, every sample exact.
 #
 # Usage: tools/observer_e2e/run.sh [release tag] [target]
 #   defaults: v4.12.0 and linux_amd64 (darwin_arm64_v8a on Apple silicon)
-# Needs: curl, unzip, cargo. Uses ports 30100, 30000, 18000 and 8073.
+# Needs: curl, unzip, cargo. Uses ports 30100, 30000, 18000, 18100 and 8073.
 set -euo pipefail
 tag="${1:-v4.12.0}"
 target="${2:-linux_amd64}"
@@ -79,11 +82,21 @@ echo "== Forwarder realtime, SeedLink and the bridge daemon, concurrently"
 now=$(date -u +%s)
 first=$(( (now + 12 + 59) / 60 * 60 ))
 run_s=$(( first + 60 + 8 - now ))
+sink() { exec "$bin/examples/wal_sink" --listen 127.0.0.1:18100 --store "$work/sink.bin" >> "$work/sink.log" 2>&1; }
+sink & s1=$!; pids+=($s1)
+sleep 1
 "$bin/examples/observer_check" --seconds 60 "${timing[@]}" > "$work/fwd.txt" 2>&1 & c1=$!
 "$bin/examples/seedlink_check" --seconds 60 "${timing[@]}" > "$work/sl.txt" 2>&1 & c2=$!
 "$bin/anyshake-spsc-bridge" --channels EHZ,EHE,EHN --ppsd EHZ,ENZ --ppsd-length 60 --ppsd-out "$work/ppsd" \
   --hvsr EHN,EHE,EHZ --hvsr-window 10 --hvsr-windows 3 --hvsr-out "$work/hvsr" \
+  --wal "$work/spool.wal" --wal-mb 64 --uplink 127.0.0.1:18100 \
   > "$work/daemon.txt" 2>&1 & d=$!; pids+=($d)
+# Link outage: the sink dies without warning, stays down 20 s, comes back.
+sleep 15
+kill -9 "$s1" 2>/dev/null || true
+wait "$s1" 2>/dev/null || true
+sleep 20
+sink & s2=$!; pids+=($s2)
 r1=0; wait $c1 || r1=$?
 r2=0; wait $c2 || r2=$?
 tail -8 "$work/fwd.txt"; tail -8 "$work/sl.txt"
@@ -101,6 +114,19 @@ echo "== daemon triggers (waiting for $run_s s in total)"
 sleep $(( run_s > 90 ? run_s - 90 : 0 ))
 kill "$d" 2>/dev/null || true; wait "$d" 2>/dev/null || true
 grep -E "^(realtime|trigger_on|trigger_off|ppsd|hvsr)" "$work/daemon.txt" || true
+echo "== uplink: sink killed for 20 s mid-run, then restarted"
+grep -E "^(wal |uplink_|wal_end)" "$work/daemon.txt" || true
+grep -E "^sink_start" "$work/sink.log" || true
+end_line="$(grep '^wal_end' "$work/daemon.txt")" || fail "the daemon did not drain its log on SIGTERM"
+field() { sed -n "s/.* $1=\([^ ]*\).*/\1/p" <<<"$end_line"; }
+[ "$(field undelivered)" = 0 ] && [ "$(field queue_full)" = 0 ] && [ "$(field evicted)" = 0 ] \
+  && [ "$(field failed)" = no ] || fail "uplink did not deliver everything: $end_line"
+grep -q '^uplink_down' "$work/daemon.txt" || fail "the sink outage was not seen by the uplink"
+[ "$(grep -c '^sink_start' "$work/sink.log")" = 2 ] || fail "the sink did not restart"
+blocks=$(awk '/^session_end/ { match($0, /blocks=[0-9]+/); n += substr($0, RSTART + 7, RLENGTH - 7) } END { print n + 0 }' "$work/daemon.txt")
+[ "$blocks" = "$(field appended)" ] || fail "daemon processed $blocks blocks but logged $(field appended)"
+"$bin/examples/uplink_check" --store "$work/sink.bin" --expect "$(field appended)" \
+  --expect-digest "$(field digest)" "${timing[@]}" | tail -10 || fail "delivered stream differs from the logged one"
 grep -q "realtime    status=confirmed samples_per_packet=25" "$work/daemon.txt" || fail "realtime switch not confirmed"
 # Scripted events start on each UTC minute with a 0.5 s rise. Every
 # uncensored onset must fall within 0.5 s after a minute, and each trigger

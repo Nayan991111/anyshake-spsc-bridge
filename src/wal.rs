@@ -11,6 +11,9 @@
 //!
 //! # Format (all integers little-endian)
 //!
+//! Identity (16 bytes at offset 128, written once at creation): magic
+//! `WLID`, a random 64-bit log id, CRC-32C.
+//!
 //! Checkpoint slot (64 bytes, at offset 0 or 64): magic `WCKP`, version,
 //! capacity, epoch, head offset, head sequence number, generation, floor
 //! (generation and sequence number, below), CRC-32C.
@@ -165,6 +168,44 @@ fn pad8(n: u64) -> u64 {
     (n + 7) & !7
 }
 
+/// Offset of the identity block, after the two checkpoint slots.
+const ID_OFF: u64 = 2 * SLOT_LEN as u64;
+const ID_MAGIC: u32 = u32::from_le_bytes(*b"WLID");
+
+fn identity_block(id: u64) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[0..4].copy_from_slice(&ID_MAGIC.to_le_bytes());
+    b[4..12].copy_from_slice(&id.to_le_bytes());
+    let crc = crc32c(&b[..12]);
+    b[12..16].copy_from_slice(&crc.to_le_bytes());
+    b
+}
+
+fn parse_identity(b: &[u8; 16]) -> Option<u64> {
+    let magic = u32::from_le_bytes(b[0..4].try_into().unwrap());
+    let crc = u32::from_le_bytes(b[12..16].try_into().unwrap());
+    (magic == ID_MAGIC && crc32c(&b[..12]) == crc)
+        .then(|| u64::from_le_bytes(b[4..12].try_into().unwrap()))
+}
+
+/// A log identity from the clock, the process and the address space; no
+/// two logs created on one machine share one in practice.
+fn fresh_id() -> u64 {
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let local = 0u8;
+    let mut z = t ^ (u64::from(std::process::id()) << 32) ^ (&local as *const u8 as u64);
+    for _ in 0..2 {
+        z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+    }
+    z
+}
+
 /// Largest record, header and padding included: a quarter of the data
 /// region, rounded down to 8 bytes.
 fn max_record(cap: u64) -> u64 {
@@ -186,6 +227,7 @@ pub struct Wal<S: Storage> {
     /// Records evicted unacknowledged because the log was full.
     dropped: u64,
     floor: Floor,
+    id: u64,
 }
 
 impl<S: Storage> std::fmt::Debug for Wal<S> {
@@ -231,6 +273,8 @@ impl<S: Storage> Wal<S> {
             s.write_at(&zeros[..n], off)?;
             off += n as u64;
         }
+        let id = fresh_id();
+        s.write_at(&identity_block(id), ID_OFF)?;
         s.sync()?;
         let head = Cursor {
             off: HEADER_LEN,
@@ -246,6 +290,7 @@ impl<S: Storage> Wal<S> {
             tail: head,
             dropped: 0,
             floor: Floor { seq: 1, gen: 1 },
+            id,
         };
         w.write_checkpoint(head)?;
         Ok((w, w_recovery(head, head, 1)))
@@ -254,6 +299,10 @@ impl<S: Storage> Wal<S> {
     /// Opens an existing log of `capacity` bytes and recovers it.
     pub fn open(s: S, capacity: u64) -> io::Result<(Self, Recovery)> {
         Self::check_capacity(capacity)?;
+        let mut idb = [0u8; 16];
+        s.read_at(&mut idb, ID_OFF)?;
+        let id = parse_identity(&idb)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no valid WAL identity"))?;
         let mut best: Option<Checkpoint> = None;
         for slot in 0..2 {
             let mut b = [0u8; SLOT_LEN];
@@ -276,6 +325,7 @@ impl<S: Storage> Wal<S> {
             tail: c.head,
             dropped: 0,
             floor: c.floor,
+            id,
         };
         // Walk the chain from the head to find the tail.
         let mut cur = c.head;
@@ -397,6 +447,12 @@ impl<S: Storage> Wal<S> {
             seq: h.seq + 1,
         };
         Ok(Some((p, next)))
+    }
+
+    /// This log's identity: random, fixed when the log is created, so a
+    /// receiver can tell a recreated log from the one it was following.
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// Oldest record kept: the durable head recovery starts from.
@@ -743,6 +799,21 @@ mod tests {
         let (w, r) = Wal::open(w.into_storage(), cap).unwrap();
         assert_eq!((r.first_seq, r.next_seq), (1, 2));
         assert_eq!(all(&w), vec![vec![0xEE; 40]]);
+    }
+
+    #[test]
+    fn the_identity_survives_reopen_changes_on_create_and_is_checked() {
+        let cap = 8192;
+        let (w, _) = Wal::create(Mem(vec![0; cap as usize]), cap).unwrap();
+        let id = w.id();
+        let (w, _) = Wal::open(w.into_storage(), cap).unwrap();
+        assert_eq!(w.id(), id);
+        let (w, _) = Wal::create(w.into_storage(), cap).unwrap();
+        assert_ne!(w.id(), id, "a recreated log is a different log");
+        let mut m = w.into_storage();
+        m.0[ID_OFF as usize + 5] ^= 1;
+        let e = Wal::open(m, cap).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

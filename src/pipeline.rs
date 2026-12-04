@@ -470,16 +470,29 @@ fn reader_loop(
     mut tx: Producer<Block, RING_BLOCKS>,
     stats: &Stats,
     dsp: &thread::Thread,
+    stop: Option<&AtomicBool>,
 ) -> io::Result<()> {
     let mut framer = LineFramer::new(MAX_LINE);
     let mut block = Block::empty();
     loop {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return Ok(());
+        }
         let spare = framer.spare();
         debug_assert!(!spare.is_empty(), "framer is drained after every read");
         let n = match sock.read(spare) {
             Ok(0) => return Ok(()),
             Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue
+            }
             Err(e) => return Err(e),
         };
         framer.commit(n);
@@ -668,6 +681,7 @@ fn dsp_loop(
     mut rx: Consumer<Block, RING_BLOCKS>,
     stats: &Stats,
     done: &AtomicBool,
+    tap: Option<&(dyn Fn(&Block) + Sync)>,
     sink: &mut dyn FnMut(Event),
 ) -> io::Result<(BTreeMap<String, ContinuityTracker>, Option<RealtimeStatus>)> {
     let mut channels: BTreeMap<String, ChannelState> = BTreeMap::new();
@@ -696,6 +710,9 @@ fn dsp_loop(
         loop {
             match rx.pop() {
                 Some(block) => {
+                    if let Some(t) = tap {
+                        t(&block);
+                    }
                     if cfg.realtime {
                         if let Some(v) = realtime.observe(&block) {
                             sink(Event::Realtime(v));
@@ -776,15 +793,38 @@ fn dsp_loop(
     Ok((continuity, realtime.verdict))
 }
 
+/// Optional additions to a session.
+#[derive(Default, Clone, Copy)]
+pub struct Hooks<'a> {
+    /// Called on the DSP thread with every parsed block, in stream order,
+    /// before it is routed (e.g. to spool it for an uplink).
+    pub tap: Option<&'a (dyn Fn(&Block) + Sync)>,
+    /// Ends the session, as if Observer had closed it, within
+    /// [`READ_POLL`] of being set.
+    pub stop: Option<&'a AtomicBool>,
+}
+
+/// Longest a blocked read waits before the session checks for a stop.
+pub const READ_POLL: Duration = Duration::from_millis(250);
+
 /// Connects once, processes the stream until Observer closes it, and
 /// returns the run summary. Every event is passed to `sink` on the DSP
 /// thread in stream order.
-pub fn run_session<F>(cfg: &Config, mut sink: F) -> io::Result<Report>
+pub fn run_session<F>(cfg: &Config, sink: F) -> io::Result<Report>
+where
+    F: FnMut(Event) + Send,
+{
+    run_session_with(cfg, Hooks::default(), sink)
+}
+
+/// [`run_session`] with [`Hooks`].
+pub fn run_session_with<F>(cfg: &Config, hooks: Hooks<'_>, mut sink: F) -> io::Result<Report>
 where
     F: FnMut(Event) + Send,
 {
     let mut sock = TcpStream::connect(&cfg.addr)?;
     sock.set_nodelay(true)?;
+    sock.set_read_timeout(Some(READ_POLL))?;
     if cfg.realtime {
         sock.write_all(CMD_REALTIME_ON)?;
     }
@@ -798,13 +838,13 @@ where
     let shut = sock.try_clone()?;
     let (continuity, realtime) = thread::scope(|s| -> io::Result<_> {
         let dsp = s.spawn(|| {
-            let r = dsp_loop(cfg, rx, &stats, &done, &mut sink);
+            let r = dsp_loop(cfg, rx, &stats, &done, hooks.tap, &mut sink);
             if r.is_err() {
                 let _ = shut.shutdown(Shutdown::Both);
             }
             r
         });
-        let reader_result = reader_loop(sock, tx, &stats, dsp.thread());
+        let reader_result = reader_loop(sock, tx, &stats, dsp.thread(), hooks.stop);
         done.store(true, Ordering::Release);
         dsp.thread().unpark();
         let out = dsp.join().expect("DSP thread panicked")?;

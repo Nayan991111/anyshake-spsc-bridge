@@ -16,7 +16,7 @@
 
 1. **Streaming site-quality certification:** McNamara & Buland PPSD against Peterson's NLNM/NHNM, and Nakamura HVSR, computed live instead of through offline MiniSEED export and ObsPy scripts. *PPSD: built, runs live in the daemon, bit-identical to ObsPy in the configuration tested (100 SPS, 600 s windows). HVSR: built (milestone M1, done 2 Dec 2026), live in the daemon, equal to hvsrpy to about 1e-14 window by window with identical SESAME verdicts.*
 2. **6-channel polarization gating** of STA/LTA candidates, to suppress urban and structural false triggers. *Milestone M3: built and validated on synthetic wavefields by 31 Jan 2027; field evaluation on the Phase 1 catalog.*
-3. **WAN-outage resilience** through a crash-consistent circular write-ahead log (WAL) that replays missed windows with their original GNSS timestamps (target: zero frames lost). *Milestone M2, target 31 Dec 2026. The log itself is built and verified under a simulated power-cut model (3 Dec 2026) and by killing a real writer process 3 000 times (4 Dec 2026); daemon integration and link-down replay through Observer are the remaining part.*
+3. **WAN-outage resilience** through a crash-consistent circular write-ahead log (WAL) that replays missed windows with their original GNSS timestamps (target: zero frames lost). *Milestone M2, target 31 Dec 2026. The log is verified under a simulated power-cut model (3 Dec 2026) and by killing a real writer process 3 000 times (4 Dec 2026). Since 4 Dec 2026 the daemon logs every block and delivers it to a remote sink that acknowledges only what it has fsynced; with the official Observer, a sink killed for 20 s mid-run ends up with exactly the stream the daemon logged, every sample exact. Remaining: the Apple silicon proof run, then the v0.8 release.*
 4. **Low edge footprint**, so spectral and polarization analytics can run on a low-power ARM64 SBC alongside Observer. *Measured on an Apple M4; the station host is measured at commissioning (M4).*
 
 ## Contents
@@ -88,14 +88,16 @@ flowchart LR
     S -->|"candidate onset"| Q["Polarization gate<br/>rectilinearity · Z-R coherence"]
     H --> E["Live PPSD, worker thread<br/>vs NLNM/NHNM"]
     H --> V["Live HVSR, worker thread<br/>SESAME criteria · anti-trigger"]
-    D -->|"pop"| W[("circular WAL<br/>crash-consistent, batched sync")]
-    W -->|"replay on WAN restore"| K["Apache Kafka (KRaft)<br/>→ TimescaleDB / remote archive"]
+    D -->|"pop, every block"| W[("circular WAL<br/>crash-consistent, group commit")]
+    W -->|"durable records only"| U["TCP uplink<br/>cumulative acks after the sink's fsync"]
+    U -->|"replay on link restore"| R[("remote sink<br/>exactly once per log id + seq")]
+    R -.->|"Phase 2"| K["Apache Kafka (KRaft)<br/>→ TimescaleDB / remote archive"]
 
     classDef done fill:#dafbe1,stroke:#1a7f37,stroke-width:2px,color:#0b3d17
     classDef planned fill:#f6f8fa,stroke:#8c959f,stroke-width:1.5px,stroke-dasharray:5 3,color:#24292f
     classDef external fill:#ddf4ff,stroke:#0969da,stroke-width:1.5px,color:#0a3069
-    class C,D,H,F,S,E,V done
-    class Q,W,K planned
+    class C,D,H,F,S,E,V,W,U,R done
+    class Q,K planned
     class A,B,P external
 ```
 
@@ -126,7 +128,7 @@ flowchart LR
 | Live HVSR in the daemon (`--hvsr EHN,EHE,EHZ`): windows cut on a sample count the three components share (Observer stamps packets off the sample grid, with read jitter, so samples are counted, not derived from the clock) so the components cut identical windows; a window is used only if all three are complete and gap-free, and rejected if any trigger was open during it (SESAME anti-triggering); a report with its SESAME verdict every N windows, appended to CSV (`--hvsr-out DIR`) | ✅ Implemented | 1 | `src/hvsr.rs`, `src/pipeline.rs`, `src/main.rs`, `examples/hvsr_check.rs` |
 | Polarization covariance gate (rectilinearity, Z-R coherence) | 🔲 Specified | 2 | not yet |
 | Crash-consistent circular WAL (library): pre-allocated file, CRC-32C records, two alternating checkpoints, generation floor against stale bytes, eviction counted when full; durable sync is `F_FULLFSYNC` on macOS (the standard library's `sync_data`); a new log file's directory entry is synced too, so a power cut cannot make an accepted log vanish | ✅ Implemented (library) | 2 | `src/wal.rs`, `tests/wal_crash.rs`, `tests/wal_kill.rs` |
-| WAL in the daemon + replay to a remote sink after a link outage (Kafka in Phase 2) | 🔲 Specified (M2) | 2 | not yet |
+| WAL in the daemon + replay to a remote sink after a link outage (`--wal FILE --uplink HOST:PORT`): every block is logged before routing (a full queue is counted, never waited on), fsynced in groups (`--wal-sync-ms`, default 100); only durable records are sent; the sink (`examples/wal_sink.rs`) fsyncs before it acknowledges and drops duplicates by (log id, sequence number); only acknowledged records are released; a random 64-bit log id, fixed at creation, tells a recreated log from the old one; SIGTERM or Ctrl-C drains the backlog for up to `--drain-s` seconds, and anything left stays in the log for the next start. Kafka is Phase 2 | ✅ Implemented | 2 | `src/uplink.rs`, `src/main.rs`, `examples/wal_sink.rs`, `examples/uplink_check.rs`, `tests/uplink.rs`, `tests/uplink_kill.rs` |
 
 ### Quick start (no hardware needed)
 
@@ -137,7 +139,7 @@ cargo run --release -- --once                          # attach, trigger on EHZ,
 cargo run --release --example bench                    # parse, DSP, ring and loopback measurements
 ```
 
-Run the official AnyShake Observer release, unmodified, with no hardware. The script downloads it, checks the binary against the published SHA-256, points Observer's hardware endpoint at the software Explorer (`tcp://127.0.0.1:30100`, protocol `v3`, model `E-C111G`) and verifies everything Observer forwards and serves (about 2 minutes; ports 30100, 30000, 18000 and 8073 must be free):
+Run the official AnyShake Observer release, unmodified, with no hardware. The script downloads it, checks the binary against the published SHA-256, points Observer's hardware endpoint at the software Explorer (`tcp://127.0.0.1:30100`, protocol `v3`, model `E-C111G`) and verifies everything Observer forwards and serves, plus the daemon's store and forward across a killed sink (about 2.5 minutes; ports 30100, 30000, 18000, 18100 and 8073 must be free):
 
 ```bash
 tools/observer_e2e/run.sh v4.12.0 linux_amd64          # Apple silicon: darwin_arm64_v8a
@@ -148,8 +150,11 @@ On the station host, point it at Observer's Forwarder (enabled by default on `lo
 ```bash
 ./target/release/anyshake-spsc-bridge --addr 127.0.0.1:30000 --channels EHZ --on 3.5 --off 1.5 \
     --ppsd EHZ,EHN,EHE --ppsd-out ./ppsd \        # hourly PPSD windows, 50% overlap
-    --hvsr EHN,EHE,EHZ --hvsr-out ./hvsr          # H/V every 30 one-minute windows, SESAME verdict
+    --hvsr EHN,EHE,EHZ --hvsr-out ./hvsr \        # H/V every 30 one-minute windows, SESAME verdict
+    --wal ./spool.wal --uplink archive.example:18100   # store and forward to a remote sink
 ```
+
+On the receiving host: `cargo run --release --example wal_sink -- --listen 0.0.0.0:18100 --store sink.bin`. The uplink is plain TCP with no authentication or encryption; across an untrusted network run it inside a VPN or an SSH tunnel.
 
 ---
 
@@ -187,6 +192,10 @@ On the station host, point it at Observer's Forwarder (enabled by default on `lo
 | The test signal is the same on every platform | 144 cases (3 seeds, 2 rates, 6 channels, 4 start indices including event starts and negative indices) from an independent Python implementation (`tools/test_signal.py`), recomputed in Rust on x86-64 Linux, AArch64 Linux and Apple silicon in CI | 589 824 samples identical; changing one sine-polynomial coefficient from 1/110 to 1/111 fails the test |
 | Daemon trigger timing through Observer | Scripted 5 Hz events starting on each UTC minute (0.5 s rise); daemon on EHZ/EHE/EHN | Onsets 200 to 228 ms after every event start, identical minute to minute, no false triggers; an event under way at the end of warm-up is reported `censored=1` |
 | Observer's own reader accepts the simulator | Observer's TCP `ReadUntil`, frame-delimiter callback and v3 decoding methods (`1b42816`), extracted unmodified, reading `explorer_sim` live: 300 frames GNSS; 300 frames with every 7th dropped and every 11th corrupted; 200 frames NTP geophone-only at 100 SPS | 44 850, 40 800 and 5 970 samples, **0 mismatches**; only the stream's first frame and the deliberately corrupted ones rejected; device id, GNSS status and packet delay decoded |
+| Store and forward through the official Observer | `tools/observer_e2e/run.sh`: daemon with `--wal --uplink` on Observer v4.12.0; 15 s after the start the sink is killed with SIGKILL, stays down 20 s and is restarted on its store; the daemon is stopped with SIGTERM; `uplink_check` reads the sink's store | Local Linux run, 4 Dec 2026: 8 412 records logged, the backlog of 1 272 replayed after the restart, **0 undelivered, 0 evicted, 0 queue overflows**; the sink holds sequence numbers 1 to 8 412 once each; its FNV-1a digest of the stream equals the daemon's; 210 300 samples, **0 mismatches**, no gaps or overlaps on any of 6 channels. The script fails on any of these |
+| Store and forward under link cuts, stalls, restarts and lies | `tests/uplink.rs`, real sockets and files: a relay that cuts the link four times mid-stream or stalls it while the log overruns by more than the send window; a daemon restarted while the sink was down; a log too small for the backlog; a sink that claims records the log has not made durable; a sink store with a torn tail; a session superseded by a newer one | Every record delivered once, in order, payload exact; the count of records evicted before delivery bounds the loss from above, and what arrives ends with the newest record; a lying sink releases nothing; nothing is sent before it is durable; a torn sink tail is cut off at the next start |
+| Store and forward survives a killed daemon | `tests/uplink_kill.rs`: the test binary relaunches itself as a spooling process that logs and delivers a deterministic block stream through a relay (cut at random for a third of the runs) to an in-process sink, reporting the last durable sequence number; SIGKILL 40 to 300 ms after it opened the log; the next process continues on the same file; finally one spool drains the backlog. 300 kills on Linux: 161 097 records | Recovery always resumes past the last durable report; the sink ends with sequence numbers 1 to 161 097 exactly once, each the block it names. **0 failures.** 30 kills run in CI on Linux and macOS. What this cannot show: a power cut (a killed process's writes survive), which is why "durable" means after `sync_data`, the operation the power-cut model above covers |
+| Store-and-forward mutations | Sink not dropping duplicates; sink not cutting a torn tail; no supersession of an old session; uplink sending records not yet durable; durability claimed at append instead of after the sync; sink's claimed position trusted beyond what is durable; acknowledged position from the sink ignored on reconnect; uplink stopping before the last acknowledgement; no skip past evicted records; evicted records counted against the send window | Each fails the suite |
 | Tests are not vacuous | Mutations: wrong Butterworth Q, warm-up gate removed, compensation removed, realtime grace shortened to 1 packet; one-sided doubling removed, 10% taper, inverted velocity-to-acceleration, no detrend, power instead of dB averaging; checksum over the header, big-endian samples, HDOP truncated, satellites unsaturated, GNSS status zeroed, negative delay wrapped; DSP failure no longer shutting the socket; rate change without closing the trigger; one sine coefficient perturbed; continuity tie at half a sample reverted, live H/V ignoring a time jump, degenerate-window screen removed | Each mutation fails the suite |
 
 Reference data are regenerated with `python3 tools/gen_reference.py > tests/data/reference.txt` (NumPy, SciPy, ObsPy) and `python3 tools/gen_hvsr_reference.py` (hvsrpy 2.1.0, used as a black box through its public API; GPL-3.0, so none of its code is in this repository); CI needs no Python. Firmware frames are regenerated with `tools/fw_golden/gen.sh <explorer checkout>`, and `tools/observer_v3/run.sh <observer checkout>` repeats the live Observer-reader check; the CI `conformance` job runs both against pinned upstream commits. No upstream code is stored in this repository: both tools compile it from a checkout. The CI `observer-release` job runs `tools/observer_e2e/run.sh` with the official release on Linux x86-64 and Apple silicon.
@@ -287,7 +296,7 @@ Measured on an Apple M4 (MacBook Air, 10 cores, macOS 27.2.1, rustc 1.92.0, rele
 | Ring overflows when paced (achieved 77× and 739× real time) | **0** | Mock Observer, 6 ch × 250 SPS, 120 s and 300 s |
 | Ring overflows under an unpaced flood | **0** at 16 124× real time on the M4; non-zero on a 2-vCPU cloud VM | Overflows are counted, never stalled on: Observer disconnects clients that stall |
 | Urban false-trigger reduction | Target > 70% vs single-channel STA/LTA | Phase 2 (polarization gate); manually reviewed 10-day catalog |
-| Frames dropped across WAN outage | Target 0 | Phase 2 (WAL); sequence-gap audit after forced link-down replay |
+| Frames dropped across a link outage | **0** of 8 412 across a 20 s sink outage (local Linux run, Observer v4.12.0; CI and Apple silicon runs pending) | Sequence-gap audit, stream digest and sample-by-sample check after the forced outage; data that never reaches the daemon (Observer or daemon down) is outside this guarantee |
 
 ---
 
@@ -311,7 +320,7 @@ The software below is built and validated without hardware, ahead of need; deplo
 | Milestone | Deliverable | Acceptance test | Target | Status |
 | :--- | :--- | :--- | :--- | :--- |
 | **M1** | Nakamura HVSR (Konno-Ohmachi smoothing, window selection) with the SESAME (2004) reliability and clear-peak criteria, live in the daemon | Same windows as an independent reference implementation: H/V curve agreement to a stated numerical tolerance and identical criterion-by-criterion SESAME verdicts; synthetic layered-site cases with a known resonance | 15 Dec 2026 | **Done 2 Dec 2026**: hvsrpy 2.1.0 agreement to 1.8×10⁻¹⁴ with identical verdicts; damped-layer site recovered within 0.2% |
-| **M2** | Crash-consistent circular write-ahead log with replay at original GNSS timestamps | Crash fuzzing: process killed at random points, recovery yields an exact prefix of what was written; forced link-down replay through the official Observer end to end with **0** frames lost, checked sample by sample | 31 Dec 2026 | In progress: log built; exact-prefix recovery verified under a simulated power-cut and torn-write model (3 Dec) and under 3 000 kills of a real writer process (4 Dec). Daemon integration and Observer replay pending |
+| **M2** | Crash-consistent circular write-ahead log with replay at original GNSS timestamps | Crash fuzzing: process killed at random points, recovery yields an exact prefix of what was written; forced link-down replay through the official Observer end to end with **0** frames lost, checked sample by sample | 31 Dec 2026 | In progress: log verified under a simulated power-cut and torn-write model (3 Dec) and 3 000 kills of a real writer (4 Dec); daemon integration and forced link-down replay through Observer, 0 records lost, every sample exact, on Linux (4 Dec). Apple silicon proof run and v0.8 release pending |
 | **M3** | 6-channel polarization gate on STA/LTA candidates | Stage A: ROC on synthetic body-wave and structural-resonance wavefields (31 Jan 2027). Stage B: false-trigger reduction against a manually reviewed Phase 1 catalog, target > 70% | 31 Jan 2027 (A) | Scheduled |
 | **M4** | Station host footprint and timing | Peak memory with live PPSD and HVSR, CPU per second of data, and GNSS timestamp accuracy measured on the station host | At commissioning | Awaiting hardware |
 

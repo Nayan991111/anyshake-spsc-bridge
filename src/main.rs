@@ -1,15 +1,22 @@
 //! `anyshake-spsc-bridge`: attach to AnyShake Observer's TCP Forwarder and
 //! report triggers, gaps and link statistics as one line per event.
 //!
-//! Runs until killed; reconnects with capped exponential backoff whenever
-//! Observer restarts or the link drops.
+//! Runs until SIGTERM or Ctrl-C; reconnects with capped exponential backoff
+//! whenever Observer restarts or the link drops. With `--wal`, every block
+//! is also written to a crash-safe log and, with `--uplink`, delivered to a
+//! remote sink that acknowledges it; on stop the backlog is drained first.
 
 use anyshake_spsc_bridge::hvsr::HvsrReport;
 use anyshake_spsc_bridge::noise_models::{nhnm_db, nlnm_db};
-use anyshake_spsc_bridge::pipeline::{run_session, Config, Event, RealtimeStatus};
+use anyshake_spsc_bridge::pipeline::{
+    run_session_with, Block, Config, Event, Hooks, RealtimeStatus,
+};
+use anyshake_spsc_bridge::uplink::{Spool, SpoolConfig};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "\
@@ -31,15 +38,59 @@ Usage: anyshake-spsc-bridge [options]
   --hvsr-window SEC    H/V window length                [60]
   --hvsr-windows N     accepted windows per H/V report  [30]
   --hvsr-out DIR       append each report to DIR/hvsr.csv
+  --wal PATH           log every block to this crash-safe file (created if missing)
+  --wal-mb N           log size in MiB, fixed at creation       [256]
+  --wal-sync-ms N      group commit: fsync at least this often [100]
+  --uplink HOST:PORT   deliver the log to a sink (examples/wal_sink.rs)
+  --drain-s N          on stop, wait this long for the sink    [10]
   --once               exit after the first session instead of reconnecting
   -h, --help           show this help
 ";
 
 struct Opts {
     cfg: Config,
+    spool: Option<SpoolConfig>,
+    drain: Duration,
     once: bool,
     ppsd_out: Option<PathBuf>,
     hvsr_out: Option<PathBuf>,
+}
+
+fn whole(name: &str, v: String) -> Result<u64, String> {
+    v.parse()
+        .map_err(|_| format!("{name}: '{v}' is not a whole number"))
+}
+
+/// Set by SIGTERM or SIGINT; the session and the spool wind down cleanly.
+static STOP: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+fn install_stop_handler() {
+    extern "C" fn on_signal(_: i32) {
+        // A second signal means "now": skip the drain.
+        if STOP.swap(true, Ordering::SeqCst) {
+            extern "C" {
+                fn _exit(code: i32) -> !;
+            }
+            // SAFETY: _exit is async-signal-safe and never returns.
+            unsafe { _exit(130) }
+        }
+    }
+    extern "C" {
+        fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    // SAFETY: the handler only touches an atomic and calls _exit, both
+    // async-signal-safe; SIGINT and SIGTERM are 2 and 15 on Linux and macOS.
+    unsafe {
+        signal(SIGINT, on_signal);
+        signal(SIGTERM, on_signal);
+    }
+}
+
+fn stopped() -> bool {
+    STOP.load(Ordering::SeqCst)
 }
 
 fn parse_args() -> Result<Opts, String> {
@@ -47,6 +98,11 @@ fn parse_args() -> Result<Opts, String> {
     let mut once = false;
     let mut ppsd_out = None;
     let mut hvsr_out = None;
+    let mut wal_path: Option<PathBuf> = None;
+    let mut wal_mb = 256u64;
+    let mut sync_ms = 100u64;
+    let mut sink: Option<String> = None;
+    let mut drain_s = 10u64;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
@@ -105,6 +161,11 @@ fn parse_args() -> Result<Opts, String> {
                     .map_err(|_| format!("--hvsr-windows: '{v}' is not a whole number"))?;
             }
             "--hvsr-out" => hvsr_out = Some(PathBuf::from(value("--hvsr-out")?)),
+            "--wal" => wal_path = Some(PathBuf::from(value("--wal")?)),
+            "--wal-mb" => wal_mb = whole("--wal-mb", value("--wal-mb")?)?,
+            "--wal-sync-ms" => sync_ms = whole("--wal-sync-ms", value("--wal-sync-ms")?)?,
+            "--uplink" => sink = Some(value("--uplink")?),
+            "--drain-s" => drain_s = whole("--drain-s", value("--drain-s")?)?,
             "--once" => once = true,
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown option '{other}'")),
@@ -116,8 +177,26 @@ fn parse_args() -> Result<Opts, String> {
     if hvsr_out.is_some() && cfg.hvsr_channels.is_none() {
         return Err("--hvsr-out needs --hvsr".into());
     }
+    if sink.is_some() && wal_path.is_none() {
+        return Err("--uplink needs --wal".into());
+    }
+    if !(1..=1 << 20).contains(&wal_mb) {
+        return Err("--wal-mb must be 1 to 1048576".into());
+    }
+    if sync_ms == 0 {
+        return Err("--wal-sync-ms must be at least 1".into());
+    }
+    let spool = wal_path.map(|path| SpoolConfig {
+        path,
+        capacity: wal_mb << 20,
+        sink,
+        sync_every: Duration::from_millis(sync_ms),
+        queue: 65_536,
+    });
     Ok(Opts {
         cfg,
+        spool,
+        drain: Duration::from_secs(drain_s),
         once,
         ppsd_out,
         hvsr_out,
@@ -327,6 +406,8 @@ fn now_ms() -> f64 {
 fn main() -> ExitCode {
     let Opts {
         cfg,
+        spool,
+        drain,
         once,
         ppsd_out,
         hvsr_out,
@@ -341,10 +422,82 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    #[cfg(unix)]
+    install_stop_handler();
+    let spool = match spool {
+        None => None,
+        Some(sc) => {
+            let say: Arc<dyn Fn(String) + Send + Sync> = Arc::new(|l| println!("{l}"));
+            match Spool::start(&sc, say) {
+                Ok((sp, rec, id)) => {
+                    println!(
+                        "wal         path={} id={id:016x} capacity={} first_seq={} next_seq={} generation={} uplink={}",
+                        sc.path.display(),
+                        sc.capacity,
+                        rec.first_seq,
+                        rec.next_seq,
+                        rec.generation,
+                        sc.sink.as_deref().unwrap_or("none")
+                    );
+                    Some(sp)
+                }
+                Err(e) => {
+                    eprintln!("error: WAL {}: {e}", sc.path.display());
+                    return ExitCode::from(2);
+                }
+            }
+        }
+    };
+    let code = sessions(
+        &cfg,
+        spool.as_ref(),
+        once,
+        ppsd_out.as_deref(),
+        hvsr_out.as_deref(),
+    );
+    if let Some(sp) = spool {
+        let s = sp.finish(drain);
+        println!(
+            "wal_end     appended={} queue_full={} next_seq={} durable_to={} acked_to={} undelivered={} evicted={} sent={} resent={} connects={} link_errors={} digest={:016x} failed={}",
+            s.appended,
+            s.queue_full,
+            s.next_seq,
+            s.durable - 1,
+            s.acked,
+            s.undelivered(),
+            s.evicted,
+            s.sent,
+            s.resent,
+            s.connects,
+            s.link_errors,
+            s.digest,
+            s.failed.as_deref().unwrap_or("no")
+        );
+    }
+    code
+}
+
+fn sessions(
+    cfg: &Config,
+    spool: Option<&Spool>,
+    once: bool,
+    ppsd_out: Option<&Path>,
+    hvsr_out: Option<&Path>,
+) -> ExitCode {
+    let tx = spool.map(Spool::sender);
+    let tap = |b: &Block| {
+        if let Some(t) = &tx {
+            t.offer(b.channel(), b.t0_ms, b.fs, b.samples());
+        }
+    };
+    let hooks = Hooks {
+        tap: tx.as_ref().map(|_| &tap as &(dyn Fn(&Block) + Sync)),
+        stop: Some(&STOP),
+    };
     let mut backoff = Duration::from_secs(1);
     loop {
         println!("connect     addr={} at={}", cfg.addr, utc(now_ms()));
-        match run_session(&cfg, |e| log(&e, ppsd_out.as_deref(), hvsr_out.as_deref())) {
+        match run_session_with(cfg, hooks, |e| log(&e, ppsd_out, hvsr_out)) {
             Ok(r) => {
                 backoff = Duration::from_secs(1);
                 println!(
@@ -370,10 +523,16 @@ fn main() -> ExitCode {
                 backoff.as_secs()
             ),
         }
-        if once {
+        if once || stopped() {
             return ExitCode::SUCCESS;
         }
-        std::thread::sleep(backoff);
+        let end = std::time::Instant::now() + backoff;
+        while std::time::Instant::now() < end && !stopped() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if stopped() {
+            return ExitCode::SUCCESS;
+        }
         backoff = (backoff * 2).min(Duration::from_secs(60));
     }
 }
