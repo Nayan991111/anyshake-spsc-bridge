@@ -6,11 +6,11 @@
 ![Rust](https://img.shields.io/badge/RUST-1.75%2B-orange?style=for-the-badge&logo=rust)
 ![Passband](https://img.shields.io/badge/PASSBAND-0.5--27_Hz_%7C_6--CH-008080?style=for-the-badge)
 ![STA/LTA](https://img.shields.io/badge/STA%2FLTA-O%281%29_PER_SAMPLE_%7C_NO_PER--SAMPLE_ALLOCATION-brightgreen?style=for-the-badge)
-![Status](https://img.shields.io/badge/STATUS-v0.7.1_LIVE_PPSD_%2B_HVSR%2C_VERIFIED_ON_THE_OFFICIAL_OBSERVER_RELEASE_%7C_AWAITING_HARDWARE-orange?style=for-the-badge)
+![Status](https://img.shields.io/badge/STATUS-v0.8.0_STORE_AND_FORWARD_%2B_LIVE_PPSD_%2B_HVSR%2C_VERIFIED_ON_THE_OFFICIAL_OBSERVER_RELEASE_%7C_AWAITING_HARDWARE-orange?style=for-the-badge)
 ![License](https://img.shields.io/badge/LICENSE-MIT-blue?style=for-the-badge)
 [![CI](https://github.com/Nayan991111/anyshake-spsc-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/Nayan991111/anyshake-spsc-bridge/actions/workflows/ci.yml)
 
-> **Deployment Status:** `v0.7.1: Forwarder ingestion, continuity audit, trigger path, live PPSD and live HVSR with the SESAME criteria, each verified against AnyShake Observer, SciPy or ObsPy; the official Observer v4.12.0 release runs unmodified on a firmware-exact Explorer simulator, sample-exact on Linux and Apple silicon`. *AnyShake Explorer (E-C111G) evaluation unit shipped; Phase 1 station commissioning and the 10-day baseline evaluation agreed with the AnyShake Team follow on arrival.*
+> **Deployment Status:** `v0.8.0: Forwarder ingestion, continuity audit, trigger path, live PPSD and live HVSR with the SESAME criteria, each verified against AnyShake Observer, SciPy or ObsPy; a crash-safe log that delivers every block to a remote sink across link outages, 0 records lost through the official Observer v4.12.0 release on a firmware-exact Explorer simulator, sample-exact on Linux and Apple silicon`. *AnyShake Explorer (E-C111G) evaluation unit cleared Indian customs on 4 Dec 2026; Phase 1 station commissioning and the 10-day baseline evaluation agreed with the AnyShake Team follow on arrival.*
 
 `anyshake-spsc-bridge` is an optional, **downstream companion daemon** written in **Rust** for the [**AnyShake Project**](https://anyshake.org/) by SensePlex Limited. It attaches to **AnyShake Observer's TCP Forwarder Service** on `127.0.0.1` and **does not modify, replace or duplicate** any Observer service (SeedLink, Archiver, MiniSEED, QuakeSense, TCP Forwarder, Nexus). Observer remains the core station server. This crate adds four capabilities on top of it. Each is either built and verified today or on a dated build schedule with a stated acceptance test ([engineering schedule](#engineering-schedule)); nothing is reported as done before its test passes:
 

@@ -5,7 +5,8 @@ abstract: >-
   Downstream companion daemon for AnyShake Observer: lock-free SPSC ingestion of
   Observer's TCP Forwarder, continuity audit, STA/LTA triggering, live PPSD
   verified bit-identical to ObsPy, live H/V with SESAME criteria verified against
-  hvsrpy, and a crash-consistent write-ahead log.
+  hvsrpy, and a crash-consistent write-ahead log that delivers every block to
+  a remote sink with acknowledgements, so link outages delay data but lose none.
 type: software
 authors:
   - family-names: Pandit
@@ -13,7 +14,8 @@ authors:
     orcid: "https://orcid.org/0009-0001-2837-2987"
 repository-code: "https://github.com/Nayan991111/anyshake-spsc-bridge"
 license: MIT
-version: 0.7.1
+version: 0.8.0
+date-released: "2026-12-05"
 keywords:
   - seismology
   - AnyShake
@@ -22,3 +24,4 @@ keywords:
   - STA/LTA
   - Rust
   - write-ahead log
+  - store and forward

@@ -67,9 +67,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with:
           go-version: "1.24"
+          # The upstream sources are cloned after this step, so there is no
+          # go.sum here to key a cache on.
+          cache: false
       - name: Fetch upstream sources
         run: |
           git clone --quiet --filter=blob:none https://github.com/anyshake/explorer /tmp/explorer
