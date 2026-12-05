@@ -171,6 +171,25 @@ fn pad8(n: u64) -> u64 {
     (n + 7) & !7
 }
 
+/// True if `s` holds the header of a complete log of `capacity` bytes: a
+/// valid identity and at least one valid checkpoint. Reads only; a log is
+/// written as soon as it is opened, so this is how to classify a file
+/// without changing it.
+pub fn is_log<S: Storage>(s: &S, capacity: u64) -> bool {
+    if Wal::<S>::check_capacity(capacity).is_err() {
+        return false;
+    }
+    let mut idb = [0u8; 16];
+    if s.read_at(&mut idb, ID_OFF).is_err() || parse_identity(&idb).is_none() {
+        return false;
+    }
+    (0..2).any(|slot| {
+        let mut b = [0u8; SLOT_LEN];
+        s.read_at(&mut b, (slot * SLOT_LEN) as u64).is_ok()
+            && parse_checkpoint(&b, capacity).is_some()
+    })
+}
+
 /// Offset of the identity block, after the two checkpoint slots.
 const ID_OFF: u64 = 2 * SLOT_LEN as u64;
 const ID_MAGIC: u32 = u32::from_le_bytes(*b"WLID");
@@ -873,6 +892,42 @@ mod tests {
         m.0[ID_OFF as usize + 5] ^= 1;
         let e = Wal::open(m, cap).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn is_log_reads_the_header_only_and_rejects_torn_or_damaged_ones() {
+        let cap = 8192;
+        let (mut w, _) = Wal::create(Mem(vec![0; cap as usize]), cap).unwrap();
+        w.append(b"x").unwrap();
+        w.sync().unwrap();
+        let m = w.into_storage();
+        assert!(is_log(&m, cap));
+        assert!(!is_log(&m, 2 * cap), "the wrong size is not this log");
+        assert!(
+            !is_log(&Mem(vec![0; cap as usize]), cap),
+            "zeros: creation never finished"
+        );
+        let mut no_id = Mem(m.0.clone());
+        no_id.0[ID_OFF as usize] ^= 1;
+        assert!(!is_log(&no_id, cap));
+        let mut no_ckpt = Mem(m.0.clone());
+        no_ckpt.0[..2 * SLOT_LEN].fill(0);
+        assert!(!is_log(&no_ckpt, cap));
+        // One valid slot is enough: zeroing a slot leaves a log exactly when
+        // the other slot is valid.
+        for slot in 0..2 {
+            let other = 1 - slot;
+            let valid = parse_checkpoint(
+                m.0[other * SLOT_LEN..(other + 1) * SLOT_LEN]
+                    .try_into()
+                    .unwrap(),
+                cap,
+            )
+            .is_some();
+            let mut z = Mem(m.0.clone());
+            z.0[slot * SLOT_LEN..(slot + 1) * SLOT_LEN].fill(0);
+            assert_eq!(is_log(&z, cap), valid, "slot {slot} zeroed");
+        }
     }
 
     #[test]

@@ -383,3 +383,106 @@ fn a_stalled_link_that_outlives_a_deep_eviction_resumes_without_a_reconnect() {
     let lost = 20_000 - got.len() as u64;
     assert!(lost <= s.evicted, "lost {lost} > evicted {}", s.evicted);
 }
+
+type Lines = Arc<std::sync::Mutex<Vec<String>>>;
+type LogFn = Arc<dyn Fn(String) + Send + Sync>;
+
+fn collecting() -> (Lines, LogFn) {
+    let lines: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let l = Arc::clone(&lines);
+    (lines, Arc::new(move |s| l.lock().unwrap().push(s)))
+}
+
+fn set_aside_files(dir: &Dir) -> Vec<std::path::PathBuf> {
+    let mut v: Vec<_> = std::fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.to_string_lossy().contains(".broken-"))
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn a_log_whose_creation_was_cut_short_is_set_aside_and_replaced() {
+    // What a power cut during creation can leave: an empty file, a file
+    // partly zeroed, or a full-length file without its header.
+    let cap = 1u64 << 20;
+    for (what, bytes) in [
+        ("empty", vec![]),
+        ("partly zeroed", vec![0u8; (cap / 3) as usize]),
+        ("no header", vec![0u8; cap as usize]),
+    ] {
+        let d = Dir::new("torn-create");
+        let path = d.file("log.wal");
+        std::fs::write(&path, &bytes).unwrap();
+        let (lines, log) = collecting();
+        let (sp, rec, _) = Spool::start(&cfg(path.clone(), cap, None), log)
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!((rec.first_seq, rec.next_seq), (1, 1), "{what}");
+        offer(&sp, 0..10, Duration::ZERO);
+        assert_eq!(sp.finish(Duration::ZERO).appended, 10, "{what}");
+        let aside = set_aside_files(&d);
+        assert_eq!(aside.len(), 1, "{what}");
+        assert_eq!(
+            std::fs::read(&aside[0]).unwrap(),
+            bytes,
+            "{what}: kept as it was"
+        );
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), cap);
+        let l = lines.lock().unwrap();
+        assert!(
+            l.iter().any(|s| s.starts_with("wal_set_aside ")),
+            "{what}: {l:?}"
+        );
+    }
+}
+
+#[test]
+fn a_damaged_log_is_set_aside_with_its_contents_kept() {
+    let cap = 1u64 << 20;
+    let d = Dir::new("damaged");
+    let path = d.file("log.wal");
+    let (sp, _, id) = Spool::start(&cfg(path.clone(), cap, None), quiet()).unwrap();
+    offer(&sp, 0..50, Duration::ZERO);
+    sp.finish(Duration::ZERO);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[..128].fill(0); // both checkpoint slots
+    std::fs::write(&path, &bytes).unwrap();
+    let (sp, rec, id2) = Spool::start(&cfg(path.clone(), cap, None), quiet()).unwrap();
+    assert_ne!(id2, id, "a new log");
+    assert_eq!(rec.next_seq, 1);
+    sp.finish(Duration::ZERO);
+    let aside = set_aside_files(&d);
+    assert_eq!(aside.len(), 1);
+    assert_eq!(
+        std::fs::read(&aside[0]).unwrap(),
+        bytes,
+        "the damaged log is kept byte for byte"
+    );
+}
+
+#[test]
+fn a_complete_log_of_another_size_is_refused_and_left_untouched() {
+    let d = Dir::new("resized");
+    let path = d.file("log.wal");
+    let (sp, _, _) = Spool::start(&cfg(path.clone(), 1 << 20, None), quiet()).unwrap();
+    offer(&sp, 0..50, Duration::ZERO);
+    sp.finish(Duration::ZERO);
+    let before = std::fs::read(&path).unwrap();
+    let e = Spool::start(&cfg(path.clone(), 2 << 20, None), quiet())
+        .err()
+        .expect("refused");
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
+    assert!(e.to_string().contains("--wal-mb 1"), "{e}");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "not one byte changed"
+    );
+    assert!(set_aside_files(&d).is_empty());
+    // With the size it was created with, it opens and keeps its records.
+    let (sp, rec, _) = Spool::start(&cfg(path, 1 << 20, None), quiet()).unwrap();
+    assert_eq!((rec.first_seq, rec.next_seq), (1, 51));
+    sp.finish(Duration::ZERO);
+}

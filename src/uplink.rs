@@ -377,7 +377,9 @@ mod sink {
             let conn = match conn {
                 Ok(c) => c,
                 Err(e) => {
+                    // E.g. out of file descriptors: back off instead of spinning.
                     log(format!("sink_accept_err error=\"{e}\""));
+                    std::thread::sleep(Duration::from_millis(100));
                     continue;
                 }
             };
@@ -417,8 +419,10 @@ mod sink {
         loop {
             let frame = match read_frame(&mut r) {
                 Ok(f) => f,
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && batch.is_empty() => {
-                    return Ok(received)
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    // The client closed between frames: keep what arrived.
+                    store.lock().unwrap().commit(id, token, &batch)?;
+                    return Ok(received);
                 }
                 Err(e) => {
                     // Keep what arrived whole; the client resends the rest.
@@ -472,7 +476,8 @@ mod spool {
     pub struct SpoolStats {
         /// Blocks handed to the spool.
         pub offered: u64,
-        /// Blocks lost because the writer queue was full.
+        /// Blocks that never reached the log: the writer queue was full, or
+        /// the log had failed (see `failed`).
         pub queue_full: u64,
         /// Records appended to the log.
         pub appended: u64,
@@ -567,11 +572,7 @@ mod spool {
         /// Opens the log (creating it if missing) and starts the threads.
         /// Returns the spool, what was recovered, and the log id.
         pub fn start(cfg: &SpoolConfig, log: Log) -> io::Result<(Spool, Recovery, u64)> {
-            let (mut w, rec) = if cfg.path.exists() {
-                wal::open_file(&cfg.path, cfg.capacity)?
-            } else {
-                wal::create_file(&cfg.path, cfg.capacity)?
-            };
+            let (mut w, rec) = open_log(&cfg.path, cfg.capacity, &*log)?;
             let largest = encode_block("XXXXXXXX", 0, 0, &[0; crate::pipeline::MAX_SAMPLES]).len();
             if w.max_payload() < largest {
                 return Err(io::Error::new(
@@ -663,6 +664,60 @@ mod spool {
             }
             stats(&self.shared)
         }
+    }
+
+    /// Opens the log at `path`, creating it if missing. A file that is not
+    /// a complete log of any size (its creation was cut short by a crash, or
+    /// its header is damaged) is renamed aside, kept as evidence, and
+    /// replaced, so the station keeps recording without anyone on site. A
+    /// complete log of another size means the configured size changed: that
+    /// is refused, and the file is left exactly as it was.
+    fn open_log(
+        path: &std::path::Path,
+        cap: u64,
+        log: &(dyn Fn(String) + Send + Sync),
+    ) -> io::Result<(Wal<File>, Recovery)> {
+        if !path.exists() {
+            return wal::create_file(path, cap);
+        }
+        let err = match wal::open_file(path, cap) {
+            Ok(v) => return Ok(v),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => e,
+            Err(e) => return Err(e),
+        };
+        let f = File::open(path)?;
+        let len = f.metadata()?.len();
+        if len != cap && wal::is_log(&f, len) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{} is a complete {len}-byte log, not {cap} bytes: start with the size it was \
+                     created with (--wal-mb {}), or move it aside to start a new one",
+                    path.display(),
+                    len >> 20
+                ),
+            ));
+        }
+        drop(f);
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut aside = path.as_os_str().to_owned();
+        aside.push(format!(".broken-{secs}"));
+        let aside = std::path::PathBuf::from(aside);
+        std::fs::rename(path, &aside)?;
+        let dir = match path.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d,
+            _ => std::path::Path::new("."),
+        };
+        File::open(dir)?.sync_all()?;
+        log(format!(
+            "wal_set_aside path={} moved_to={} reason=\"{err}\"",
+            path.display(),
+            aside.display()
+        ));
+        wal::create_file(path, cap)
     }
 
     fn stats(sh: &Shared) -> SpoolStats {
