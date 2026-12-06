@@ -210,22 +210,25 @@ fn parse_identity(b: &[u8; 16]) -> Option<u64> {
         .then(|| u64::from_le_bytes(b[4..12].try_into().unwrap()))
 }
 
-/// A log identity from the clock, the process and the address space; no
-/// two logs created on one machine share one in practice.
+/// A fresh log identity: SipHash keyed from operating-system randomness
+/// (std's `RandomState`), over a per-process counter, the clock and the
+/// process id. The counter makes every call in a process distinct and the
+/// random keys make processes and machines independent; the clock's
+/// resolution plays no part (macOS gives whole microseconds).
 fn fresh_id() -> u64 {
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let local = 0u8;
-    let mut z = t ^ (u64::from(std::process::id()) << 32) ^ (&local as *const u8 as u64);
-    for _ in 0..2 {
-        z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-    }
-    z
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(CALLS.fetch_add(1, Ordering::Relaxed));
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    );
+    h.write_u32(std::process::id());
+    h.finish()
 }
 
 /// Largest record, header and padding included: a quarter of the data
@@ -888,6 +891,11 @@ mod tests {
         assert_eq!(w.id(), id);
         let (w, _) = Wal::create(w.into_storage(), cap).unwrap();
         assert_ne!(w.id(), id, "a recreated log is a different log");
+        // Back to back, far faster than any clock tick: every id distinct.
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..10_000 {
+            assert!(seen.insert(fresh_id()), "a log id repeated");
+        }
         let mut m = w.into_storage();
         m.0[ID_OFF as usize + 5] ^= 1;
         let e = Wal::open(m, cap).unwrap_err();
