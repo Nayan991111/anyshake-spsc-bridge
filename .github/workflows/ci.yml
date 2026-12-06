@@ -34,6 +34,8 @@ jobs:
         with:
           toolchain: stable
       - run: cargo test --release --all-targets
+      - name: README commands run as printed
+        run: cargo build --release --examples && tools/readme_check/run.sh
       - run: cargo run --release --example bench
 
   msrv:

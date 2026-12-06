@@ -486,3 +486,90 @@ fn a_complete_log_of_another_size_is_refused_and_left_untouched() {
     assert_eq!((rec.first_seq, rec.next_seq), (1, 51));
     sp.finish(Duration::ZERO);
 }
+
+/// xorshift64*: deterministic noise for the garbage tests.
+fn noise(seed: &mut u64, n: usize) -> Vec<u8> {
+    (0..n)
+        .map(|_| {
+            *seed ^= *seed >> 12;
+            *seed ^= *seed << 25;
+            *seed ^= *seed >> 27;
+            (seed.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8
+        })
+        .collect()
+}
+
+#[test]
+fn garbage_never_panics_the_decoders() {
+    use anyshake_spsc_bridge::uplink::read_frame;
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    for i in 0..200_000usize {
+        let n = (i * 7919) % 300;
+        let mut b = noise(&mut seed, n);
+        if i % 3 == 0 && b.len() > 2 {
+            b[0] = 1; // a plausible version byte reaches deeper
+        }
+        let _ = decode_block(&b);
+        let _ = read_frame(&mut &b[..]);
+        let _ = read_hello(&mut &b[..]);
+        let _ = read_have(&mut &b[..]);
+    }
+}
+
+#[test]
+fn a_damaged_store_opens_without_panicking_and_keeps_its_intact_prefix() {
+    let d = Dir::new("store-noise");
+    let p = d.file("s.bin");
+    let mut st = SinkStore::open(&p).unwrap();
+    let (t, _) = st.claim(3);
+    let batch: Vec<(u64, Vec<u8>)> = (1..=20).map(|s| (s, vec![s as u8; 33])).collect();
+    st.commit(3, t, &batch).unwrap();
+    drop(st);
+    let good = std::fs::read(&p).unwrap();
+    let mut seed = 7u64;
+    for k in 0..2_000usize {
+        let mut b = good.clone();
+        let cut = k % (good.len() + 1);
+        b.truncate(cut);
+        b.extend(noise(&mut seed, k % 97));
+        std::fs::write(&p, &b).unwrap();
+        let st = SinkStore::open(&p).unwrap();
+        // Whatever survives is a prefix of the 20 records, in order.
+        let h = st.have(3);
+        assert!(h <= 20);
+        drop(st);
+        let recs = SinkStore::read_all(&p).unwrap();
+        assert_eq!(recs.len() as u64, h);
+        assert!(recs
+            .iter()
+            .zip(1u64..)
+            .all(|(r, s)| r.seq == s && r.payload == vec![s as u8; 33]));
+    }
+}
+
+#[test]
+fn the_sink_survives_garbage_connections_and_keeps_serving() {
+    let d = Dir::new("sink-noise");
+    let store = d.file("sink.bin");
+    let addr = start_sink(&store);
+    let mut seed = 11u64;
+    for k in 0..200usize {
+        if let Ok(mut c) = std::net::TcpStream::connect(&addr) {
+            let mut b = noise(&mut seed, 1 + k * 13 % 4000);
+            if k % 2 == 0 {
+                // A valid greeting, then garbage frames.
+                let mut h = Vec::new();
+                anyshake_spsc_bridge::uplink::write_hello(&mut h, 99, 1).unwrap();
+                h.extend_from_slice(&b);
+                b = h;
+            }
+            let _ = c.write_all(&b);
+        }
+    }
+    // A real spool still gets everything through, exactly once.
+    let (sp, _, id) = Spool::start(&cfg(d.file("log.wal"), 1 << 20, Some(addr)), quiet()).unwrap();
+    offer(&sp, 0..200, Duration::ZERO);
+    let s = sp.finish(Duration::from_secs(20));
+    assert_eq!(s.undelivered(), 0, "{s:?}");
+    assert_exactly(&received(&store, id, 0), 200);
+}
