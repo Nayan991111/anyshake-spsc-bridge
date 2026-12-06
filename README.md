@@ -1,6 +1,6 @@
 # ⚡ anyshake-spsc-bridge
 
-### **Non-Intrusive Rust Companion for AnyShake Observer: Lock-Free SPSC Ingestion, Verified STA/LTA Triggering an ObsPy-Equivalent PPSD Engine (NLNM/NHNM) and SESAME-Assessed HVSR for the 0.5-27 Hz Passband; Polarization Gating and a Crash-Consistent WAL on a Dated Build Schedule**
+### **Non-Intrusive Rust Companion for AnyShake Observer: Lock-Free SPSC Ingestion, Verified STA/LTA Triggering an ObsPy-Equivalent PPSD Engine (NLNM/NHNM) and SESAME-Assessed HVSR for the 0.5-27 Hz Passband, and Crash-Consistent Store-and-Forward Across Link Outages; Polarization Gating on a Dated Build Schedule**
 
 ![Platform](https://img.shields.io/badge/PLATFORM-ARM64_LINUX_%7C_APPLE_SILICON-black?style=for-the-badge&logo=linux)
 ![Rust](https://img.shields.io/badge/RUST-1.75%2B-orange?style=for-the-badge&logo=rust)
@@ -9,6 +9,7 @@
 ![Status](https://img.shields.io/badge/STATUS-v0.8.0_STORE_AND_FORWARD_%2B_LIVE_PPSD_%2B_HVSR%2C_VERIFIED_ON_THE_OFFICIAL_OBSERVER_RELEASE_%7C_AWAITING_HARDWARE-orange?style=for-the-badge)
 ![License](https://img.shields.io/badge/LICENSE-MIT-blue?style=for-the-badge)
 [![CI](https://github.com/Nayan991111/anyshake-spsc-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/Nayan991111/anyshake-spsc-bridge/actions/workflows/ci.yml)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24899033.svg)](https://doi.org/10.5281/zenodo.24899033)
 
 > **Deployment Status:** `v0.8.0: Forwarder ingestion, continuity audit, trigger path, live PPSD and live HVSR with the SESAME criteria, each verified against AnyShake Observer, SciPy or ObsPy; a crash-safe log that delivers every block to a remote sink across link outages, 0 records lost through the official Observer v4.12.0 release on a firmware-exact Explorer simulator, sample-exact on Linux and Apple silicon`. *AnyShake Explorer (E-C111G) evaluation unit cleared Indian customs on 4 Dec 2026; Phase 1 station commissioning and the 10-day baseline evaluation agreed with the AnyShake Team follow on arrival.*
 
@@ -16,7 +17,7 @@
 
 1. **Streaming site-quality certification:** McNamara & Buland PPSD against Peterson's NLNM/NHNM, and Nakamura HVSR, computed live instead of through offline MiniSEED export and ObsPy scripts. *PPSD: built, runs live in the daemon, bit-identical to ObsPy in the configuration tested (100 SPS, 600 s windows). HVSR: built (milestone M1, done 2 Dec 2026), live in the daemon, equal to hvsrpy to about 1e-14 window by window with identical SESAME verdicts.*
 2. **6-channel polarization gating** of STA/LTA candidates, to suppress urban and structural false triggers. *Milestone M3: built and validated on synthetic wavefields by 31 Jan 2027; field evaluation on the Phase 1 catalog.*
-3. **WAN-outage resilience** through a crash-consistent circular write-ahead log (WAL) that replays missed windows with their original GNSS timestamps (target: zero frames lost). *Milestone M2, target 31 Dec 2026. The log is verified under a simulated power-cut model (3 Dec 2026) and by killing a real writer process 3 000 times (4 Dec 2026). Since 4 Dec 2026 the daemon logs every block and delivers it to a remote sink that acknowledges only what it has fsynced; with the official Observer, a sink killed for 20 s mid-run ends up with exactly the stream the daemon logged, every sample exact. The same runs pass on Apple silicon (4 Dec 2026). Remaining: the v0.8 release.*
+3. **WAN-outage resilience** through a crash-consistent circular write-ahead log (WAL) and an acknowledged uplink: every block is replayed after a link outage with the timestamps Observer gave it (GNSS time on the E-C111G), and nothing is released until a remote sink has fsynced it. *Milestone M2, released in v0.8.0 (6 Dec 2026, [DOI 10.5281/zenodo.24899034](https://doi.org/10.5281/zenodo.24899034)). Through the official Observer, a sink killed for 20 s mid-run ends up with exactly the stream the daemon logged, every sample exact, on Linux and Apple silicon; the log itself holds under a simulated power-cut model and 3 000 kills of a real writer. Loss is zero while the backlog fits the log; beyond that the oldest records are evicted and counted.*
 4. **Low edge footprint**, so spectral and polarization analytics can run on a low-power ARM64 SBC alongside Observer. *Measured on an Apple M4; the station host is measured at commissioning (M4).*
 
 ## Contents
@@ -27,7 +28,7 @@
 
 ## 📈 Results at a glance
 
-Every figure below is drawn by [`tools/figures/make_figures.py`](tools/figures/make_figures.py) from this crate's own engine output ([`examples/figure_data.rs`](examples/figure_data.rs)), on the same inputs the reference tests use. Before drawing, the script recomputes the independent reference (ObsPy, run live on the same samples) or loads it (the committed hvsrpy outputs), and it refuses to draw if they disagree. The agreement it measured is recorded in [`docs/figures/agreement.txt`](docs/figures/agreement.txt). All inputs are synthetic, with known answers. No station data exists yet: the Explorer is awaiting commissioning.
+Every plotted figure below is drawn by [`tools/figures/make_figures.py`](tools/figures/make_figures.py) from this crate's own engine output ([`examples/figure_data.rs`](examples/figure_data.rs)), on the same inputs the reference tests use. Before drawing, the script recomputes the independent reference (ObsPy, run live on the same samples) or loads it (the committed hvsrpy outputs), and it refuses to draw if they disagree. The agreement it measured is recorded in [`docs/figures/agreement.txt`](docs/figures/agreement.txt). All inputs are synthetic, with known answers. No station data exists yet: the Explorer is awaiting commissioning.
 
 **Horizontal-to-vertical spectral ratio against hvsrpy 2.1.0.**
 
@@ -72,6 +73,31 @@ cargo run --release --example figure_data -- /tmp/figdata
 python3 tools/figures/make_figures.py /tmp/figdata
 ```
 
+**Store and forward across a killed sink, as it ran on Apple silicon (4 Dec 2026, official Observer v4.12.0).** Every number in the diagram is from that run's output; the full log is reproduced by [`tools/observer_e2e/run.sh`](tools/observer_e2e/run.sh).
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant O as Observer v4.12.0<br/>(Forwarder)
+    participant D as Daemon<br/>WAL + uplink
+    participant S as wal_sink<br/>(remote store)
+    O->>D: blocks, 6 channels, live
+    D->>D: append to the log, fsync every 100 ms
+    D->>S: only fsynced records: seq 1, 2, 3 ...
+    S->>S: fsync its store
+    S-->>D: cumulative ack (last heard: 864)
+    Note over S: SIGKILL, store holds 1 to 870
+    D->>D: keeps logging, 13 reconnect attempts refused
+    Note over S: restarted 20 s later, recovers 870 records
+    D->>S: hello: log id
+    S-->>D: have 870
+    D->>S: resend from 871: backlog to 2142, then live
+    S-->>D: acks up to 5988
+    Note over D,S: SIGTERM: daemon drains, logged 5988 = held 5988<br/>sequence unbroken, stream digest equal, 0 of 149 700 samples differ
+```
+
+Step 8 is why nothing was sent twice (`resent=0`): the sink had stored six records whose acknowledgement never reached the daemon, and on reconnect the daemon took the sink's count, not its own.
+
 ---
 
 ## 🏗️ Non-Intrusive Companion Architecture (0.5-27 Hz Nominal Passband)
@@ -88,7 +114,7 @@ flowchart LR
     S -->|"candidate onset"| Q["Polarization gate<br/>rectilinearity · Z-R coherence"]
     H --> E["Live PPSD, worker thread<br/>vs NLNM/NHNM"]
     H --> V["Live HVSR, worker thread<br/>SESAME criteria · anti-trigger"]
-    D -->|"pop, every block"| W[("circular WAL<br/>crash-consistent, group commit")]
+    D -->|"pop: every block, via a bounded queue<br/>that never makes the DSP thread wait"| W[("circular WAL, own thread<br/>crash-consistent, group commit")]
     W -->|"durable records only"| U["TCP uplink<br/>cumulative acks after the sink's fsync"]
     U -->|"replay on link restore"| R[("remote sink<br/>exactly once per log id + seq")]
     R -.->|"Phase 2"| K["Apache Kafka (KRaft)<br/>→ TimescaleDB / remote archive"]
@@ -326,7 +352,7 @@ The software below is built and validated without hardware, ahead of need; deplo
 | Milestone | Deliverable | Acceptance test | Target | Status |
 | :--- | :--- | :--- | :--- | :--- |
 | **M1** | Nakamura HVSR (Konno-Ohmachi smoothing, window selection) with the SESAME (2004) reliability and clear-peak criteria, live in the daemon | Same windows as an independent reference implementation: H/V curve agreement to a stated numerical tolerance and identical criterion-by-criterion SESAME verdicts; synthetic layered-site cases with a known resonance | 15 Dec 2026 | **Done 2 Dec 2026**: hvsrpy 2.1.0 agreement to 1.8×10⁻¹⁴ with identical verdicts; damped-layer site recovered within 0.2% |
-| **M2** | Crash-consistent circular write-ahead log with replay at original GNSS timestamps | Crash fuzzing: process killed at random points, recovery yields an exact prefix of what was written; forced link-down replay through the official Observer end to end with **0** frames lost, checked sample by sample | 31 Dec 2026 | In progress: log verified under a simulated power-cut and torn-write model (3 Dec) and 3 000 kills of a real writer (4 Dec); daemon integration and forced link-down replay through Observer, 0 records lost, every sample exact, on Linux (4 Dec). the same on Apple silicon (4 Dec). v0.8 release pending |
+| **M2** | Crash-consistent circular write-ahead log with replay at the original timestamps (GNSS time on the E-C111G) | Crash fuzzing: process killed at random points, recovery yields an exact prefix of what was written; forced link-down replay through the official Observer end to end with **0** frames lost, checked sample by sample | 31 Dec 2026 | **Done, 6 Dec 2026: v0.8.0, [DOI 10.5281/zenodo.24899034](https://doi.org/10.5281/zenodo.24899034).** Log verified under a simulated power-cut and torn-write model (3 Dec) and 3 000 kills of a real writer (4 Dec); forced link-down replay through the official Observer, 0 records lost, every sample exact, on Linux and Apple silicon (4 Dec), and in CI on both |
 | **M3** | 6-channel polarization gate on STA/LTA candidates | Stage A: ROC on synthetic body-wave and structural-resonance wavefields (31 Jan 2027). Stage B: false-trigger reduction against a manually reviewed Phase 1 catalog, target > 70% | 31 Jan 2027 (A) | Scheduled |
 | **M4** | Station host footprint and timing | Peak memory with live PPSD and HVSR, CPU per second of data, and GNSS timestamp accuracy measured on the station host | At commissioning | Awaiting hardware |
 
@@ -359,7 +385,10 @@ The software below is built and validated without hardware, ahead of need; deplo
 
 ## 📝 Citing
 
-If this software contributes to your work, please cite it; [`CITATION.cff`](CITATION.cff) has the details, and GitHub shows them under "Cite this repository". A versioned Zenodo DOI will be minted with the next release. Please also cite the AnyShake Project, and the reference implementations this crate is verified against (ObsPy, hvsrpy), listed below.
+If this software contributes to your work, please cite it. All versions: [10.5281/zenodo.24899033](https://doi.org/10.5281/zenodo.24899033) (always resolves to the latest). This release, v0.8.0: [10.5281/zenodo.24899034](https://doi.org/10.5281/zenodo.24899034). [`CITATION.cff`](CITATION.cff) has the details, and GitHub shows them under "Cite this repository":
+
+> Pandit, N. (2026). *anyshake-spsc-bridge: a non-intrusive Rust companion for AnyShake Observer* (Version v0.8.0) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24899034
+ Please also cite the AnyShake Project, and the reference implementations this crate is verified against (ObsPy, hvsrpy), listed below.
 
 ---
 
