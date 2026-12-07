@@ -34,7 +34,7 @@ cd "$work"
 "$bin/examples/mock_observer" --seconds 120 --speed 10 > mock.log 2>&1 & pids+=($!)
 sleep 1
 # No `timeout`: macOS does not ship it. 120 s guard by hand.
-bash "$work/cmd.sh" > daemon.txt 2> daemon.err & d=$!; pids+=($d)
+bash "$work/cmd.sh" > daemon.txt 2> daemon.err & d=$!; pids+=("$d")
 for _ in $(seq 1200); do kill -0 "$d" 2>/dev/null || break; sleep 0.1; done
 if kill -0 "$d" 2>/dev/null; then fail "the daemon did not finish within 120 s"; fi
 rc=0; wait "$d" || rc=$?

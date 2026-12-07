@@ -20,6 +20,24 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
 
+  service:
+    # The systemd unit under real systemd: start, restart after SIGKILL,
+    # drain on stop, no restart loop on a bad configuration. x86-64 and
+    # AArch64, the station PC's likely architectures.
+    name: service (systemd, ${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - run: cargo build --release --examples
+      - run: tools/service_check/run.sh
+
   test:
     name: test (${{ matrix.os }})
     strategy:
