@@ -6,8 +6,8 @@
 #
 #   tools/service_check/run.sh   (Linux with systemd as PID 1 and sudo; CI)
 #
-# Builds nothing: run `cargo build --release --examples` first. Uses ports
-# 30000 and 18100. Removes everything it installed on exit.
+# Builds nothing: run `cargo build --release --bins --examples` first. Uses
+# ports 30000 and 18100. Removes everything it installed on exit.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 bin="$root/target/release"
@@ -22,13 +22,17 @@ cleanup() {
   sudo rm -f /etc/systemd/system/$unit.service /etc/$unit.conf /usr/local/bin/anyshake-spsc-bridge
   sudo systemctl daemon-reload || true
   sudo rm -rf /var/lib/private/$unit /var/lib/$unit
-  for p in "${pids[@]:-}"; do kill "$p" 2>/dev/null || true; done
+  # The stand-in Observer runs under a restart loop: stop the loop's child too.
+  for p in "${pids[@]:-}"; do pkill -P "$p" 2>/dev/null || true; kill "$p" 2>/dev/null || true; done
   wait 2>/dev/null || true
   rm -rf "$work"
   exit "$rc"
 }
 trap cleanup EXIT
 [ "$(ps -p 1 -o comm=)" = systemd ] || { echo "service_check: needs systemd as PID 1"; exit 2; }
+for b in anyshake-spsc-bridge examples/wal_sink examples/mock_observer; do
+  [ -x "$bin/$b" ] || { echo "service_check: $bin/$b is missing: run cargo build --release --bins --examples first"; exit 2; }
+done
 prop() { systemctl show -p "$1" --value "$unit"; }
 # Re-read on every call, so wait_for polls the live value.
 prop_is() { [ "$(prop "$1")" = "$2" ]; }

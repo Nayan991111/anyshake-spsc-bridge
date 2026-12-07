@@ -35,7 +35,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
-      - run: cargo build --release --examples
+      - run: cargo build --release --bins --examples
       - run: tools/service_check/run.sh
 
   test:
@@ -53,7 +53,7 @@ jobs:
           toolchain: stable
       - run: cargo test --release --all-targets
       - name: README commands run as printed
-        run: cargo build --release --examples && tools/readme_check/run.sh
+        run: cargo build --release --bins --examples && tools/readme_check/run.sh
       - run: cargo run --release --example bench
 
   msrv:

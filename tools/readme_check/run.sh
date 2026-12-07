@@ -4,7 +4,7 @@
 # from the README block that contains "--uplink archive.example:18100"; the
 # placeholder host becomes a local sink and --once is appended, nothing else.
 #
-#   tools/readme_check/run.sh        (after cargo build --release --examples)
+#   cargo build --release --bins --examples && tools/readme_check/run.sh
 #
 # Uses ports 30000 and 18100. Cleans up after itself.
 set -euo pipefail
@@ -21,6 +21,9 @@ cleanup() {
 }
 trap cleanup EXIT
 fail() { echo "readme_check: FAIL: $*"; exit 3; }
+for b in anyshake-spsc-bridge examples/wal_sink examples/mock_observer examples/uplink_check; do
+  [ -x "$bin/$b" ] || fail "$bin/$b is missing: run cargo build --release --bins --examples first"
+done
 
 block="$(awk '/^```bash$/{f=1;b="";next} /^```$/{if(f&&b~/--uplink archive\.example:18100/){printf "%s",b;exit} f=0;next} f{b=b $0 "\n"}' "$root/README.md")"
 [ -n "$block" ] || fail "no README block with --uplink archive.example:18100"
