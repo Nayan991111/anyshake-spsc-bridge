@@ -14,7 +14,13 @@ bin="$root/target/release"
 unit=anyshake-spsc-bridge
 work="$(mktemp -d)"
 pids=()
-fail() { echo "service_check: FAIL: $*"; sudo journalctl -u "$unit" --no-pager -n 40 || true; exit 3; }
+fail() {
+  echo "service_check: FAIL: $*"
+  sudo journalctl -u "$unit" --no-pager -n 40 || true
+  echo "-- Observer stand-in"; grep -v '^ \|^stack\|^note' "$work/mock.log" 2>/dev/null | tail -12 || true
+  echo "-- sink"; tail -5 "$work/sink.log" 2>/dev/null || true
+  exit 3
+}
 cleanup() {
   rc=$?
   sudo systemctl stop "$unit" 2>/dev/null || true
@@ -55,10 +61,15 @@ sink_above() { local n; n="$(sink_count)"; [ -n "$n" ] && [ "$n" -gt "$1" ]; }
 confirmed_sessions() { journal | grep -c '^realtime    status=confirmed' || true; }
 confirmed_at_least() { [ "$(confirmed_sessions)" -ge "$1" ]; }
 
-# Observer stand-in, restarted whenever its client goes away (it aborts when
-# the client disappears; no core dumps, which would delay its restart), and a
-# sink.
-( ulimit -c 0; while true; do "$bin/examples/mock_observer" --seconds 3600 --speed 1 >> "$work/mock.log" 2>&1; sleep 0.2; done ) &
+# Observer stand-in, restarted whenever its client goes away (it serves one
+# client and exits nonzero when that client disappears), and a sink. The loop
+# turns errexit off: inherited, it would end the loop at the first exit and
+# leave nothing listening for the restarted service.
+( set +e; while true; do
+    "$bin/examples/mock_observer" --seconds 3600 --speed 1 >> "$work/mock.log" 2>&1
+    echo "mock_observer exited $?" >> "$work/mock.log"
+    sleep 0.2
+  done ) &
 pids+=($!)
 "$bin/examples/wal_sink" --listen 127.0.0.1:18100 --store "$work/sink.bin" > "$work/sink.log" 2>&1 &
 pids+=($!)
@@ -95,7 +106,8 @@ journal | grep '^wal .*generation=2 ' | sed 's/^/   /'
 # reconnect backoff (1 + 2 + 4 + 8 + 16 + 32 s) while the stand-in restarts.
 wait_for 90 "the restarted service streams again" confirmed_at_least 2
 wait_for 90 "new records reach the sink after the restart" sink_above "$((killed_at + 60))"
-echo "   streaming again: sink held $killed_at records at the kill, $(sink_count) now"
+echo "   streaming again: sink held $killed_at records at the kill, $(sink_count) now;" \
+  "Observer stand-in started $(grep -c '^mock_observer listening' "$work/mock.log") times"
 
 echo "== 3. SIGTERM: the session ends, the backlog drains, exit 0"
 sudo systemctl stop "$unit"
