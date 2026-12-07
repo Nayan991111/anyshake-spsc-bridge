@@ -6,12 +6,12 @@
 ![Rust](https://img.shields.io/badge/RUST-1.75%2B-orange?style=for-the-badge&logo=rust)
 ![Passband](https://img.shields.io/badge/PASSBAND-0.5--27_Hz_%7C_6--CH-008080?style=for-the-badge)
 ![STA/LTA](https://img.shields.io/badge/STA%2FLTA-O%281%29_PER_SAMPLE_%7C_NO_PER--SAMPLE_ALLOCATION-brightgreen?style=for-the-badge)
-![Status](https://img.shields.io/badge/STATUS-v0.8.0_STORE_AND_FORWARD_%2B_LIVE_PPSD_%2B_HVSR%2C_VERIFIED_ON_THE_OFFICIAL_OBSERVER_RELEASE_%7C_AWAITING_HARDWARE-orange?style=for-the-badge)
+![Status](https://img.shields.io/badge/STATUS-v0.8.1_STORE_AND_FORWARD_%2B_LIVE_PPSD_%2B_HVSR%2C_VERIFIED_ON_THE_OFFICIAL_OBSERVER_RELEASE_%7C_AWAITING_HARDWARE-orange?style=for-the-badge)
 ![License](https://img.shields.io/badge/LICENSE-MIT-blue?style=for-the-badge)
 [![CI](https://github.com/Nayan991111/anyshake-spsc-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/Nayan991111/anyshake-spsc-bridge/actions/workflows/ci.yml)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24899033.svg)](https://doi.org/10.5281/zenodo.24899033)
 
-> **Deployment Status:** `v0.8.0: Forwarder ingestion, continuity audit, trigger path, live PPSD and live HVSR with the SESAME criteria, each verified against AnyShake Observer, SciPy or ObsPy; a crash-safe log that delivers every block to a remote sink across link outages, 0 records lost through the official Observer v4.12.0 release on a firmware-exact Explorer simulator, sample-exact on Linux and Apple silicon`. *AnyShake Explorer (E-C111G) evaluation unit cleared Indian customs on 4 Dec 2026; Phase 1 station commissioning and the 10-day baseline evaluation agreed with the AnyShake Team follow on arrival.*
+> **Deployment Status:** `v0.8.1: Forwarder ingestion, continuity audit, trigger path, live PPSD and live HVSR with the SESAME criteria, each verified against AnyShake Observer, SciPy or ObsPy; a crash-safe log that delivers every block to a remote sink across link outages, 0 records lost through the official Observer v4.12.0 release on a firmware-exact Explorer simulator, sample-exact on Linux and Apple silicon`. *AnyShake Explorer (E-C111G) evaluation unit cleared Indian customs on 4 Dec 2026; Phase 1 station commissioning and the 10-day baseline evaluation agreed with the AnyShake Team follow on arrival.*
 
 `anyshake-spsc-bridge` is an optional, **downstream companion daemon** written in **Rust** for the [**AnyShake Project**](https://anyshake.org/) by SensePlex Limited. It attaches to **AnyShake Observer's TCP Forwarder Service** on `127.0.0.1` and **does not modify, replace or duplicate** any Observer service (SeedLink, Archiver, MiniSEED, QuakeSense, TCP Forwarder, Nexus). Observer remains the core station server. This crate adds four capabilities on top of it. Each is either built and verified today or on a dated build schedule with a stated acceptance test ([engineering schedule](#engineering-schedule)); nothing is reported as done before its test passes:
 
@@ -385,9 +385,9 @@ The software below is built and validated without hardware, ahead of need; deplo
 
 ## 📝 Citing
 
-If this software contributes to your work, please cite it. All versions: [10.5281/zenodo.24899033](https://doi.org/10.5281/zenodo.24899033) (always resolves to the latest). This release, v0.8.0: [10.5281/zenodo.24899034](https://doi.org/10.5281/zenodo.24899034). [`CITATION.cff`](CITATION.cff) has the details, and GitHub shows them under "Cite this repository":
+If this software contributes to your work, please cite it. All versions: [10.5281/zenodo.24899033](https://doi.org/10.5281/zenodo.24899033) (always resolves to the latest release; each release also has its own DOI, listed on that page, e.g. v0.8.0: [10.5281/zenodo.24899034](https://doi.org/10.5281/zenodo.24899034)). [`CITATION.cff`](CITATION.cff) has the details, and GitHub shows them under "Cite this repository":
 
-> Pandit, N. (2026). *anyshake-spsc-bridge: a non-intrusive Rust companion for AnyShake Observer* (Version v0.8.0) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24899034
+> Pandit, N. (2026). *anyshake-spsc-bridge: a non-intrusive Rust companion for AnyShake Observer* [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24899033
  Please also cite the AnyShake Project, and the reference implementations this crate is verified against (ObsPy, hvsrpy), listed below.
 
 ---

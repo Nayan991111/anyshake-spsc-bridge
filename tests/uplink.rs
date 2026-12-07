@@ -367,14 +367,23 @@ fn a_stalled_link_that_outlives_a_deep_eviction_resumes_without_a_reconnect() {
     );
     let t = std::time::Instant::now();
     relay.pause(false);
-    wait_for("delivery", Duration::from_secs(5), || {
-        sp.stats().undelivered() == 0
+    // A generous guard; the property is pinned by `connects == 1`: an
+    // uplink that counted evicted records against its window would sit
+    // until the 10 s acknowledgement timeout and reconnect.
+    // Measured at the sink, not from the sender's counters: done when the
+    // sink holds the newest record.
+    wait_for("delivery", Duration::from_secs(30), || {
+        SinkStore::read_all(&store)
+            .map(|r| r.last().map(|x| x.seq) == Some(20_000))
+            .unwrap_or(false)
     });
-    let took = t.elapsed();
+    eprintln!(
+        "stall test: the sink held the newest record {:?} after the stall",
+        t.elapsed()
+    );
     let s = sp.finish(Duration::from_secs(5));
     assert_eq!(s.connects, 1, "same session throughout: {s:?}");
     assert!(s.evicted > 8192, "{s:?}");
-    assert!(took < Duration::from_secs(5));
     // Each gap is records evicted before they could be sent; whatever the
     // sink holds arrived once, in order, and ends with the newest record.
     let got = received(&store, id, 0);

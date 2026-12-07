@@ -210,11 +210,12 @@ fn parse_identity(b: &[u8; 16]) -> Option<u64> {
         .then(|| u64::from_le_bytes(b[4..12].try_into().unwrap()))
 }
 
-/// A fresh log identity: SipHash keyed from operating-system randomness
-/// (std's `RandomState`), over a per-process counter, the clock and the
-/// process id. The counter makes every call in a process distinct and the
-/// random keys make processes and machines independent; the clock's
-/// resolution plays no part (macOS gives whole microseconds).
+/// A fresh log identity: SipHash with the keys of a new std `RandomState`,
+/// whose seed std documents as a best-effort draw from a secure source of
+/// randomness provided by the host, over a per-process counter, the clock
+/// and the process id. The counter keeps every call in a process distinct
+/// whatever the seed; the seed separates processes and machines. The
+/// clock's resolution plays no part (macOS gives whole microseconds).
 fn fresh_id() -> u64 {
     use std::hash::{BuildHasher, Hasher};
     use std::sync::atomic::{AtomicU64, Ordering};

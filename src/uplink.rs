@@ -506,7 +506,10 @@ mod spool {
     }
 
     impl SpoolStats {
-        /// Durable records the sink does not have yet.
+        /// Durable records the sink does not have yet. Exact once the spool
+        /// has finished (the final sync has run). While it runs, a log so
+        /// small that records are evicted before their first sync can read
+        /// low, because "durable" only advances at a sync; check the sink.
         pub fn undelivered(&self) -> u64 {
             self.durable.saturating_sub(self.acked + 1)
         }

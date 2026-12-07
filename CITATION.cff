@@ -14,16 +14,13 @@ authors:
     orcid: "https://orcid.org/0009-0001-2837-2987"
 repository-code: "https://github.com/Nayan991111/anyshake-spsc-bridge"
 license: MIT
-version: 0.8.0
+version: 0.8.1
 doi: 10.5281/zenodo.24899033
 identifiers:
   - type: doi
     value: 10.5281/zenodo.24899033
     description: All versions; resolves to the latest.
-  - type: doi
-    value: 10.5281/zenodo.24899034
-    description: Version 0.8.0.
-date-released: "2026-12-06"
+date-released: "2026-12-07"
 keywords:
   - seismology
   - AnyShake
