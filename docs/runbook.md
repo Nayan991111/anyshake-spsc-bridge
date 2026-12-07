@@ -85,7 +85,7 @@ Lines that need action:
 
 | Line | What it means | What to do |
 |---|---|---|
-| `session_err ... retry_in_s=` repeating | Observer's Forwarder cannot be reached; the daemon retries with backoff up to 60 s. | Check that Observer runs and its Forwarder is enabled on the port in `--addr`. |
+| `session_err ... retry_in_s=` repeating | Observer's Forwarder cannot be reached; the daemon retries with backoff doubling from 1 s up to 60 s, so once Observer is up the first session can start up to a minute later. | Check that Observer runs and its Forwarder is enabled on the port in `--addr`. |
 | `realtime status=unconfirmed` | Only 1 s packets arrive. | Detection still works with 1 s latency; see the reason in the line. |
 | `gap chan=... missing_samples=N` | Samples were lost before they reached the daemon (Observer or the serial link). | Check Observer's own logs and the Explorer connection. |
 | `session_end ... checksum_errors=N` or `parse_errors=N` above 0 | Damaged lines on the Forwarder link. | Same as a gap. |
@@ -163,9 +163,12 @@ PPSD and H/V output.
 On every push, under real systemd on x86-64 and AArch64:
 
 1. It starts, runs as a non-root dynamic user, creates the log in the state
-   directory and connects (to a stand-in Observer) and to a sink.
-2. After `SIGKILL`, systemd restarts it once and the log reopens as
-   generation 2.
-3. `systemctl stop` drains: `wal_end` shows `undelivered=0` and the exit
-   status is 0.
+   directory, gets realtime confirmed by a stand-in Observer, and records
+   reach a sink.
+2. After `SIGKILL`, systemd restarts it once, the log reopens as generation
+   2, and the restarted service streams again: a new confirmed session and
+   new records at the sink.
+3. `systemctl stop` drains: `wal_end` shows `undelivered=0`, the last life
+   appended data, the exit status is 0, and the sink holds every record from
+   1 to the last acknowledged one exactly once, across the kill.
 4. With an unknown flag it fails with exit status 2 and is not restarted.
