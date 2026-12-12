@@ -341,13 +341,13 @@ Measured on an Apple M4 (MacBook Air, 10 cores, macOS 27.2.1, rustc 1.92.0, rele
 - [x] **Phase 0 (Completed):** SPSC ring buffer and O(1) STA/LTA prototype.
 - [x] **Phase 1 software, ingestion and trigger path (v0.2):** Forwarder protocol, continuity audit, causal conditioning and STA/LTA, verified against Observer, SciPy and ObsPy, with a mock Observer for hardware-free testing.
 - [ ] **Phase 1 Gate (Station Commissioning & 10-Day Baseline Report):**
-  - [ ] Physical bolt-down installation of the AnyShake Explorer full station on Pier A-01, with low-ripple 9-12 V DC supply.
+  - [ ] Installation of the AnyShake Explorer on its three leveling feet at the Phase 1 site, levelled and aligned to true north, with a low-ripple 9-12 V DC supply ([commissioning log](docs/station/commissioning-log.md)).
   - [ ] A stable, 24/7 publicly accessible live AnyShake Observer webpage and real-time waveform feed for featuring on [anyshake.org](https://anyshake.org/).
   - [ ] At least 10 consecutive days of uninterrupted monitoring and data-quality evaluation.
   - [ ] An **Initial Technical Report** to the AnyShake Team covering:
     - station uptime, RS-232/RS-485 link stability and waveform continuity;
     - 0.5-27 Hz PPSD, compared with NLNM/NHNM where those are defined (periods from 0.1 s, so 0.5 to 10 Hz), for day/night and calm/windy periods;
-    - an HVSR baseline of Pier A-01 with its SESAME verdict, for the velocity triad and, separately, the acceleration triad;
+    - an HVSR baseline of the Phase 1 site with its SESAME verdict, for the velocity triad and, separately, the acceleration triad;
     - GNSS timing accuracy and clock drift, measured rather than assumed.
 ### Engineering schedule
 
@@ -370,12 +370,12 @@ The software below is built and validated without hardware, ahead of need; deplo
 |---|---|
 | **Station** | Bengal Basin Coastal Seismic Station |
 | **General location** | Purba Medinipur, West Bengal, India (≈ 21.88° N, 87.59° E) |
-| **Pier** | Pier A-01: interior 300 × 300 mm load-bearing RCC column tied to the pile cap, under a ventilated canopy |
+| **Site** | Recorded at installation in the [commissioning log](docs/station/commissioning-log.md), with its floor level |
 | **Instrument** | AnyShake Explorer E-C111G: 3-ch 4.5 Hz velocity geophone (EHZ/EHN/EHE) + 3-ch MEMS accelerometer (ENZ/ENN/ENE) |
 | **Channel codes** | `EH?` / `EN?` (Observer's defaults). Strict SEED band codes for a short-period sensor: `E` for 80 to < 250 SPS, `D` for 250 to < 1000 SPS, so 250 SPS data are strictly `DH?` / `DN?` |
 | **Timing** | GNSS-disciplined; accuracy to be measured in Phase 1 (vendor: millisecond-level) |
 | **Power** | Low-ripple 9-12 V DC to the instrument with battery backup; the as-built configuration and its measured uptime are documented in the Phase 1 report |
-| **Site network** | Fiber broadband; reachability independently measured by [RIPE Atlas probe #1018718](https://atlas.ripe.net/probes/1018718/) |
+| **Site network** | Recorded at installation |
 | **Operator** | **Nayan Pandit**, UG Computer Science Researcher, Indian Institute of Technology (IIT) |
 
 **Licensing and authorship:**

@@ -1,6 +1,7 @@
 # Station commissioning log
 
-Station: Pier A-01, Purba Medinipur, West Bengal, India.
+Station: Purba Medinipur, West Bengal, India. The Phase 1 site is recorded in
+the dated entries below.
 Instrument: AnyShake Explorer (E-C111G), sponsored by SensePlex Limited.
 
 This station is an independent research initiative in collaboration with the
@@ -52,3 +53,29 @@ Still to record: the board's serial number, the duty charged, and a check of
 every item against the packing list in the printed guide.
 
 Not yet done: assembly, installation on the pier, Observer, the live feed.
+
+## 2026-12-12: assembled, not yet powered
+
+The geophones, board and clear enclosure were assembled following the
+AnyShake assembly guide. The instrument has not been powered on.
+
+The kit also holds an ST-LINK V2 programmer with jumper wires. It is for
+firmware flashing only and is not used during Phase 1; the firmware is not
+changed during the baseline.
+
+Phase 1 site: changed from Pier A-01 to a first-floor (G+1) room in the
+operator's home in Purba Medinipur, where mains backup and an internet
+connection are available. Pier A-01 stood on an upper deck of a building,
+while AnyShake's setup guide recommends ground-level or basement concrete;
+the room's floor is also above ground, so the Phase 1 report states the floor
+level and treats wind-driven building motion as a known contributor to the
+horizontal channels.
+
+Before first power-on: check geophone polarity (red to +, black to -) on all
+three channels, set the DIP switches, align the board's north arrow to true
+north with a compass held well away from the geophone magnets, and place the
+GNSS antenna where it sees open sky.
+
+Still needed before Phase 1 can start: a USB to RS-232 (DB9) adapter for the
+host, since the board's data link is RS-232 and the host has no serial port,
+and a computer that can run Observer continuously for 10 days.
