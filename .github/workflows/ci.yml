@@ -111,7 +111,8 @@ jobs:
 
   observer-release:
     # The official Observer release binary, unmodified, on the simulator:
-    # Forwarder, SeedLink and the daemon's trigger timing, sample-exact.
+    # Forwarder, SeedLink and the daemon's trigger timing, sample-exact;
+    # then the same release behind a faulty USB-to-TCP bridge.
     name: observer v4.12.0 release (${{ matrix.target }})
     strategy:
       fail-fast: false
@@ -128,3 +129,4 @@ jobs:
         with:
           toolchain: stable
       - run: tools/observer_e2e/run.sh v4.12.0 ${{ matrix.target }}
+      - run: tools/bridge_check/run.sh v4.12.0 ${{ matrix.target }}
