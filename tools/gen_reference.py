@@ -130,17 +130,22 @@ VEL_PAZ = {
 # An accelerometer seen as a velocity sensor: H_vel = S * (j w).
 ACC_PAZ = {"zeros": [0j], "poles": [], "gain": 1.0, "sensitivity": 1670.7030433430377}
 
-PPSD_FS = 100.0
 PPSD_LEN = 600.0
-PPSD_N = 90_000
-for name, seed, noise, arrivals, paz in [
-    ("ehz", 77, 1000.0, [(200.0, 50000.0, 3.0, 20.0), (500.0, 20000.0, 0.8, 60.0)], VEL_PAZ),
-    ("enz", 78, 2.0, [(200.0, 200.0, 3.0, 20.0)], ACC_PAZ),
-]:
+PPSD_SECONDS = 900
+# 100 SPS (the first cases) and 250 SPS, the Explorer's default rate and the
+# one AnyShake recommends for a first baseline. Same 900 s of signal each.
+PPSD_CASES = [
+    (100.0, "ehz", 77, 1000.0, [(200.0, 50000.0, 3.0, 20.0), (500.0, 20000.0, 0.8, 60.0)], VEL_PAZ),
+    (100.0, "enz", 78, 2.0, [(200.0, 200.0, 3.0, 20.0)], ACC_PAZ),
+    (250.0, "ehz250", 77, 1000.0, [(200.0, 50000.0, 3.0, 20.0), (500.0, 20000.0, 0.8, 60.0)], VEL_PAZ),
+    (250.0, "enz250", 78, 2.0, [(200.0, 200.0, 3.0, 20.0)], ACC_PAZ),
+]
+for PPSD_FS, name, seed, noise, arrivals, paz in PPSD_CASES:
+    PPSD_N = int(PPSD_SECONDS * PPSD_FS)
     data = synth(seed, PPSD_FS, noise, arrivals, PPSD_N)
     tr = Trace(np.asarray(data, dtype=np.int32))
     tr.stats.network, tr.stats.station, tr.stats.location = "AS", "SHAKE", "00"
-    tr.stats.channel = name.upper()
+    tr.stats.channel = name[:3].upper()
     tr.stats.sampling_rate = PPSD_FS
     tr.stats.starttime = UTCDateTime(2026, 11, 28)
     ppsd = PPSD(tr.stats, metadata=paz, ppsd_length=PPSD_LEN, overlap=0.5)

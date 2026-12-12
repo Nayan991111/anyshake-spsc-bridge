@@ -1,5 +1,6 @@
 //! Agreement with ObsPy's `PPSD` and matplotlib's `mlab.psd` on two
-//! E-C111G channels. Reference data: `tools/gen_reference.py`.
+//! E-C111G channels, at 100 SPS and at 250 SPS (the Explorer's default rate).
+//! Reference data: `tools/gen_reference.py`.
 
 use anyshake_spsc_bridge::ppsd::{Ppsd, PpsdConfig, PpsdStream};
 use anyshake_spsc_bridge::response::Response;
@@ -7,9 +8,9 @@ use anyshake_spsc_bridge::spectral::{cosine_taper, Welch};
 use anyshake_spsc_bridge::synth::{Arrival, Synth};
 use std::collections::HashMap;
 
-const FS: f64 = 100.0;
 const LEN_S: f64 = 600.0;
-const N: usize = 90_000;
+/// Seconds of synthetic signal per case, as in the generator.
+const SECONDS: f64 = 900.0;
 
 fn reference() -> HashMap<String, Vec<f64>> {
     let text = include_str!("data/reference.txt");
@@ -55,12 +56,13 @@ fn fnv1a64(v: &[i32]) -> u64 {
 
 struct Case {
     name: &'static str,
+    fs: f64,
     trace: Vec<i32>,
     response: Response,
 }
 
-fn cases() -> [Case; 2] {
-    let make = |seed, noise, arrivals: Vec<(f64, f64, f64, f64)>| {
+fn cases() -> Vec<Case> {
+    let make = |fs: f64, seed, noise, arrivals: Vec<(f64, f64, f64, f64)>| {
         let arrivals = arrivals
             .into_iter()
             .map(|(onset_s, amplitude, freq_hz, decay_s)| Arrival {
@@ -70,27 +72,32 @@ fn cases() -> [Case; 2] {
                 decay_s,
             })
             .collect();
-        let mut s = Synth::new(seed, FS, noise, arrivals);
-        let mut v = vec![0i32; N];
+        let mut s = Synth::new(seed, fs, noise, arrivals);
+        let mut v = vec![0i32; (SECONDS * fs) as usize];
         s.fill(&mut v);
         v
     };
-    [
-        Case {
-            name: "ehz",
+    let mut out = Vec::new();
+    for (fs, ehz, enz) in [(100.0, "ehz", "enz"), (250.0, "ehz250", "enz250")] {
+        out.push(Case {
+            name: ehz,
+            fs,
             trace: make(
+                fs,
                 77,
                 1000.0,
                 vec![(200.0, 50000.0, 3.0, 20.0), (500.0, 20000.0, 0.8, 60.0)],
             ),
             response: Response::e_c111g_velocity(),
-        },
-        Case {
-            name: "enz",
-            trace: make(78, 2.0, vec![(200.0, 200.0, 3.0, 20.0)]),
+        });
+        out.push(Case {
+            name: enz,
+            fs,
+            trace: make(fs, 78, 2.0, vec![(200.0, 200.0, 3.0, 20.0)]),
             response: Response::e_c111g_acceleration(),
-        },
-    ]
+        });
+    }
+    out
 }
 
 fn cfg() -> PpsdConfig {
@@ -115,12 +122,12 @@ fn welch_matches_matplotlib_mlab_psd() {
         let meta = reference_u64(&format!("ppsd_{}_meta", c.name));
         let (nfft, nlap) = (meta[1] as usize, meta[2] as usize);
         let mut w = Welch::new(nfft, nlap, cosine_taper(nfft, 0.2));
-        let x: Vec<f64> = c.trace[..(FS * LEN_S) as usize]
+        let x: Vec<f64> = c.trace[..(c.fs * LEN_S) as usize]
             .iter()
             .map(|&v| f64::from(v))
             .collect();
         let mut out = vec![0.0; nfft / 2 + 1];
-        w.psd(&x, FS, &mut out);
+        w.psd(&x, c.fs, &mut out);
         let want = &r[&format!("ppsd_{}_mlab_psd_counts_every8", c.name)];
         let mut worst = 0.0f64;
         for (k, &want_k) in (0..out.len()).step_by(8).zip(want) {
@@ -139,7 +146,7 @@ fn ppsd_matches_obspy_bins_windows_and_histogram() {
     let r = reference();
     for c in cases() {
         let meta = reference_u64(&format!("ppsd_{}_meta", c.name));
-        let mut p = Ppsd::new(FS, &c.response, &cfg()).unwrap();
+        let mut p = Ppsd::new(c.fs, &c.response, &cfg()).unwrap();
         assert_eq!((p.nfft() as u64, meta[1]), (meta[1], meta[1]), "nfft");
 
         let centers = &r[&format!("ppsd_{}_period_centers", c.name)];
@@ -209,14 +216,14 @@ fn ppsd_matches_obspy_bins_windows_and_histogram() {
 fn streaming_produces_the_same_windows_as_obspy() {
     for c in cases() {
         let meta = reference_u64(&format!("ppsd_{}_meta", c.name));
-        let mut s = PpsdStream::new(FS, &c.response, &cfg()).unwrap();
+        let mut s = PpsdStream::new(c.fs, &c.response, &cfg()).unwrap();
         // Feed in uneven chunks, as packets would arrive.
         let mut produced = 0;
         for chunk in c.trace.chunks(2_437) {
             produced += s.push(chunk).len();
         }
         assert_eq!(produced as u64, meta[3], "{}: window count", c.name);
-        let mut direct = Ppsd::new(FS, &c.response, &cfg()).unwrap();
+        let mut direct = Ppsd::new(c.fs, &c.response, &cfg()).unwrap();
         for st in reference_u64(&format!("ppsd_{}_starts", c.name)) {
             let st = st as usize;
             let win: Vec<f64> = c.trace[st..st + direct.window_len()]
