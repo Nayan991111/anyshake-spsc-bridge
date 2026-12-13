@@ -36,6 +36,7 @@ pub mod ppsd;
 pub mod response;
 pub mod ring;
 pub mod spectral;
+pub mod station;
 pub mod synth;
 pub mod trigger;
 pub mod uplink;

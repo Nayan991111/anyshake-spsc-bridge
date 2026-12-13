@@ -8,7 +8,9 @@
 #   A. Faulty bridge: every sample Observer forwards must match the
 #      simulator exactly, every timestamp must name its sample, and no channel
 #      may have a gap or overlap (observer_check, 60 s).
-#   B. One pause of 3 s at 100 s: reported, not judged. Observer gives up on
+#   station_check (the real-hardware acceptance tool) reads the same stream
+#   in parts A and B: it must pass in A and must fail in B.
+#   B. One pause of 3 s at 100 s: Observer's own loss is reported, not judged. Observer gives up on
 #      a frame after 2 s (ReadUntil deadline in proto_v3_stream.go), so a
 #      longer pause in the byte stream is expected to cost data; this part
 #      measures how much.
@@ -106,15 +108,23 @@ grep -q "service forwarder is listening" "$work/observer.log" || fail "Observer 
 sleep 15
 
 echo "== A. through the faulty bridge, 60 s"
+"$bin/station_check" --seconds 55 > "$work/a_station.txt" 2>&1 & sc=$!
 "$bin/observer_check" --seconds 60 "${timing[@]}" > "$work/a.txt" 2>&1 || { cat "$work/a.txt"; fail "A: data or timing differ through the bridge"; }
 tail -3 "$work/a.txt"
+wait "$sc" || { cat "$work/a_station.txt"; fail "A: station_check failed on a clean stream"; }
+echo "A: station_check PASS on the same stream"
 stalls=$(grep -o 'stalls=[0-9]*' "$work/relay.log" | tail -1 | cut -d= -f2)
 [ "${stalls:-0}" -ge 2 ] || fail "A: the relay did not pause during the check (stalls=${stalls:-0})"
 echo "A: PASS through ${stalls} pauses of 1.5 s"
 
 echo "== B. one 3 s pause at 100 s (measured, not judged)"
 while [ $(( $(date +%s) - t0 )) -lt 90 ]; do sleep 1; done
+"$bin/station_check" --seconds 25 > "$work/b_station.txt" 2>&1 & sc=$!
 "$bin/observer_check" --seconds 25 "${timing[@]}" > "$work/b.txt" 2>&1 && b_rc=0 || b_rc=$?
+if wait "$sc"; then cat "$work/b_station.txt"; fail "B: station_check passed a stream with a 3 s outage"; fi
+grep -q "FAIL EHZ: 1 gaps" "$work/b_station.txt" || { cat "$work/b_station.txt"; fail "B: station_check did not name the gap"; }
+grep "  FAIL " "$work/b_station.txt"
+echo "B: station_check FAIL as required (negative control)"
 grep -q "one-off stall" "$work/relay.log" || fail "B: the relay did not make the 3 s pause"
 { grep -E "^gap:|missing|unparseable" "$work/b.txt" || true; } | head -8
 echo "B: observer_check exit $b_rc; Observer log: $(grep -c 'timeout when reading' "$work/observer.log") read timeouts, $(grep -c 'invalid checksum' "$work/observer.log") checksum errors in total"

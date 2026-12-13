@@ -79,3 +79,49 @@ GNSS antenna where it sees open sky.
 Still needed before Phase 1 can start: a USB to RS-232 (DB9) adapter for the
 host, since the board's data link is RS-232 and the host has no serial port,
 and a computer that can run Observer continuously for 10 days.
+
+## 2026-12-13: switch settings, host selected, acceptance gates
+
+Correction to the 12 Dec entry: no separate USB to RS-232 adapter is
+needed. AnyShake confirmed that the USB cable supplied with the kit is itself
+a USB to RS-232 adapter (it plugs into the board's left-hand DB9 port).
+
+Acquisition settings, from AnyShake (12 Dec 2026), for 250 SPS, 115200 baud,
+GNSS time and all six channels:
+
+| Switch | Setting |
+|---|---|
+| SW5 (baud rate) | 1 OFF, 2 ON (115200) |
+| SW3 (sample rate) | 1 OFF, 2 OFF (250 SPS) |
+| OPTIONS | 1 OFF, 2 ON, 3 ON (GNSS, 6 channels) |
+| BOOT0, BOOT1 | 0, 0 (normal acquisition) |
+
+Observer's hardware endpoint must use the same baud rate (115200).
+AnyShake's storage estimate at this rate is 400 to 800 MB of database per
+day; the plan budgets 1 GB per day and sets retention in Observer's Archiver.
+
+Host selection. A spare Android phone (Oppo A3s, Android 8.1, not rooted)
+was tested first and rejected:
+
+* Observer v4.12.0 (`linux_arm64_v8a`) runs on it inside a user-space Linux
+  environment; the binary's SHA-256 matched the published digest.
+* Without root, Android reaches a USB serial adapter only through a
+  USB-to-TCP bridge app. The bridge app installed for the test (USB Serial
+  Telnet Server, Play Store build) has no raw mode, so it would double every
+  0xFF byte in the Explorer's binary frames.
+* The DontKillMyApp benchmark, 8 hours with the screen off on Wi-Fi, scored
+  39% in total (work 6%, main 6%, alarm 72%): the phone suspends most
+  background work, which for a station means data loss.
+
+Selected host: Raspberry Pi Zero 2 W with Raspberry Pi OS Lite. AnyShake
+confirmed that its 512 MB is enough for Observer running 24/7 at 250 SPS on
+six channels with the web dashboard, and advised against memory-heavy work
+such as daily helicorder plotting.
+
+Before the 10-day baseline starts, the hardware must pass
+`examples/station_check` on a bench test from a Mac (Observer's macOS build,
+direct serial), then again on the Pi: all six channels at 250 SPS, no
+unparseable lines, no gaps or overlaps, no flat channel, packet time within
+5 s of the host's clock, and, at rest with the board level, an accelerometer
+gravity reading of 0.90 to 1.10 g (16 384 counts per g from Observer's
+E-C111G scale).
