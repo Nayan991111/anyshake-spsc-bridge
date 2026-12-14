@@ -6,7 +6,7 @@
 //! ```text
 //! cargo run --release --example station_check -- [--addr 127.0.0.1:30000]
 //!     [--seconds 60] [--codes EHZ,EHE,EHN,ENZ,ENE,ENN] [--rate 250]
-//!     [--max-offset-s 5] [--gravity]
+//!     [--max-offset-s 5] [--gravity] [--stall-ms 2000] [--report-every 0]
 //! ```
 //!
 //! Gates (exit 0 only if all hold):
@@ -21,24 +21,57 @@
 //!   from Observer's own E-C111G scale. The tolerance is a chosen margin for
 //!   accelerometer zero-g offset and sensitivity error, not a vendor figure.
 //!
-//! Also printed, not judged: per-channel mean, standard deviation and peak,
-//! and the angle of the gravity vector from the vertical axis.
+//! Also printed, not judged: per-channel mean, standard deviation and peak;
+//! the angle of the gravity vector from the vertical axis; and the timing of
+//! delivery: the delay from each packet's last sample to its arrival here
+//! (p50, p99, max), the time between consecutive packets of a channel
+//! (p50, p99, max), and how many of those intervals reached `--stall-ms`
+//! (Observer's v3 reader gives up on a packet after 2 s, see
+//! anyshake/observer#49). Percentiles come from 1 ms histograms of fixed
+//! size, so a run of days uses no more memory than a run of minutes.
+//! `--report-every S` prints the cumulative tables every S seconds.
 
 use anyshake_spsc_bridge::continuity::{Continuity, ContinuityTracker};
 use anyshake_spsc_bridge::forwarder::{parse_line, Frame, LineFramer, CMD_REALTIME_ON};
 use anyshake_spsc_bridge::response::Response;
-use anyshake_spsc_bridge::station::{counts_per_g, gravity, ChannelStats};
+use anyshake_spsc_bridge::station::{counts_per_g, gravity, ChannelStats, MsHistogram, Quantile};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[derive(Default)]
+/// Histogram range: delivery delays and intervals beyond a minute are
+/// counted as out of range (their exact extremes are still kept).
+const HIST_RANGE_MS: i64 = 60_000;
+
 struct Chan {
     stats: ChannelStats,
     cont: ContinuityTracker,
     wrong_rate: u64,
-    offsets_ms: Vec<i64>,
+    /// Arrival here minus the packet's last-sample time, ms.
+    delay: MsHistogram,
+    /// Time between consecutive packets of this channel, ms.
+    interval: MsHistogram,
+    last_arrival: Option<Instant>,
+    stalls: u64,
+}
+
+impl Chan {
+    fn new() -> Self {
+        Self {
+            stats: ChannelStats::default(),
+            cont: ContinuityTracker::default(),
+            wrong_rate: 0,
+            delay: MsHistogram::new(HIST_RANGE_MS),
+            interval: MsHistogram::new(HIST_RANGE_MS),
+            last_arrival: None,
+            stalls: 0,
+        }
+    }
+}
+
+fn q(h: &MsHistogram, p: f64) -> String {
+    h.quantile(p).map_or("-".to_owned(), |v| v.to_string())
 }
 
 fn main() {
@@ -48,6 +81,8 @@ fn main() {
     let mut rate = 250u32;
     let mut max_offset_s = 5.0f64;
     let mut want_gravity = false;
+    let mut stall_ms = 2_000i64;
+    let mut report_every = 0u64;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         if a == "--gravity" {
@@ -61,8 +96,10 @@ fn main() {
             "--codes" => codes = v,
             "--rate" => rate = v.parse().expect("--rate"),
             "--max-offset-s" => max_offset_s = v.parse().expect("--max-offset-s"),
+            "--stall-ms" => stall_ms = v.parse().expect("--stall-ms"),
+            "--report-every" => report_every = v.parse().expect("--report-every"),
             _ => {
-                eprintln!("usage: station_check [--addr A] [--seconds S] [--codes C,..] [--rate SPS] [--max-offset-s S] [--gravity]");
+                eprintln!("usage: station_check [--addr A] [--seconds S] [--codes C,..] [--rate SPS] [--max-offset-s S] [--gravity] [--stall-ms MS] [--report-every S]");
                 std::process::exit(2);
             }
         }
@@ -79,7 +116,9 @@ fn main() {
     let (mut lines, mut bad_lines) = (0u64, 0u64);
     let mut framer = LineFramer::new(64 * 1024);
     let mut out = vec![0i32; 8192];
-    let end = Instant::now() + Duration::from_secs(seconds);
+    let start = Instant::now();
+    let end = start + Duration::from_secs(seconds);
+    let mut next_report = (report_every > 0).then(|| start + Duration::from_secs(report_every));
     while Instant::now() < end {
         match s.read(framer.spare()) {
             Ok(0) => {
@@ -97,6 +136,7 @@ fn main() {
                 break;
             }
         }
+        let arrived = Instant::now();
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -112,14 +152,26 @@ fn main() {
             };
             lines += 1;
             let h = &p.header;
-            let c = chans.entry(h.channel.to_owned()).or_default();
+            let c = chans.entry(h.channel.to_owned()).or_insert_with(Chan::new);
+            if let Some(prev) = c.last_arrival {
+                let gap = arrived.duration_since(prev).as_millis() as i64;
+                c.interval.push(gap);
+                if gap >= stall_ms {
+                    c.stalls += 1;
+                    eprintln!(
+                        "stall: {} no packet for {gap} ms before t={}",
+                        h.channel, h.timestamp_ms
+                    );
+                }
+            }
+            c.last_arrival = Some(arrived);
             if h.sample_rate != rate {
                 c.wrong_rate += 1;
             }
             c.stats.push(&out[..p.len]);
             if h.sample_rate > 0 {
                 let end_ms = h.timestamp_ms + (p.len as i64 * 1000) / i64::from(h.sample_rate);
-                c.offsets_ms.push(now_ms - end_ms);
+                c.delay.push(now_ms - end_ms);
             }
             if let Continuity::Gap { samples } =
                 c.cont.observe(h.timestamp_ms, h.sample_rate, p.len)
@@ -129,6 +181,14 @@ fn main() {
                     h.channel, h.timestamp_ms
                 );
             }
+        }
+        if next_report.is_some_and(|t| Instant::now() >= t) {
+            let elapsed = start.elapsed().as_secs();
+            println!(
+                "station_check: report at {elapsed} s ({lines} lines, {bad_lines} unparseable)"
+            );
+            print_timing(&codes, &chans, stall_ms);
+            next_report = Some(Instant::now() + Duration::from_secs(report_every));
         }
     }
 
@@ -144,11 +204,10 @@ fn main() {
             fails.push(format!("{code}: no data"));
             continue;
         };
-        c.offsets_ms.sort_unstable();
-        let off_s = c
-            .offsets_ms
-            .get(c.offsets_ms.len() / 2)
-            .map_or(f64::NAN, |&m| m as f64 / 1000.0);
+        let off_s = match c.delay.quantile(0.5) {
+            Some(Quantile::Exact(m)) => m as f64 / 1000.0,
+            _ => f64::NAN,
+        };
         println!(
             "  {code}  {:>9}  {:>4}({:>6}) {:>8}  {:>14.1}  {:>14.1}  {:>13}  {:>8.3}",
             c.stats.n,
@@ -181,6 +240,7 @@ fn main() {
             ));
         }
     }
+    print_timing(&codes, &chans, stall_ms);
     let extra: Vec<&String> = chans.keys().filter(|k| !codes.contains(k)).collect();
     if !extra.is_empty() {
         println!("  also seen (not judged): {extra:?}");
@@ -205,4 +265,32 @@ fn main() {
     let pass = fails.is_empty();
     println!("station_check: {}", if pass { "PASS" } else { "FAIL" });
     std::process::exit(if pass { 0 } else { 1 });
+}
+
+/// Delivery timing per channel, cumulative.
+fn print_timing(codes: &[String], chans: &BTreeMap<String, Chan>, stall_ms: i64) {
+    println!(
+        "  chan  delay ms p50/p99/max      interval ms p50/p99/max   intervals >= {stall_ms} ms"
+    );
+    for code in codes {
+        let Some(c) = chans.get(code) else { continue };
+        let dmax = c
+            .delay
+            .min_max()
+            .map_or("-".to_owned(), |(_, m)| m.to_string());
+        let imax = c
+            .interval
+            .min_max()
+            .map_or("-".to_owned(), |(_, m)| m.to_string());
+        println!(
+            "  {code}  {:>7}/{:>7}/{:>7}    {:>7}/{:>7}/{:>7}    {:>8}",
+            q(&c.delay, 0.5),
+            q(&c.delay, 0.99),
+            dmax,
+            q(&c.interval, 0.5),
+            q(&c.interval, 0.99),
+            imax,
+            c.stalls
+        );
+    }
 }

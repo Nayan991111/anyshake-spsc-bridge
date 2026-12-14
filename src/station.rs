@@ -83,9 +83,149 @@ pub fn gravity(z: f64, e: f64, n: f64, counts_per_g: f64) -> (f64, f64) {
     (g, angle)
 }
 
+/// Fixed-memory histogram of whole-millisecond values in
+/// `[-range_ms, range_ms]`, so percentiles over a run of days need no
+/// per-packet storage (one 1 ms bucket per value, 8 bytes each). Values
+/// outside the range are counted, never dropped, and the smallest and
+/// largest values are kept exactly.
+#[derive(Debug, Clone)]
+pub struct MsHistogram {
+    range: i64,
+    counts: Vec<u64>,
+    below: u64,
+    above: u64,
+    n: u64,
+    min: i64,
+    max: i64,
+}
+
+/// A percentile from [`MsHistogram::quantile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quantile {
+    /// The exact nearest-rank value, in ms.
+    Exact(i64),
+    /// The rank falls among values below `-range_ms`.
+    BelowRange,
+    /// The rank falls among values above `range_ms`.
+    AboveRange,
+}
+
+impl MsHistogram {
+    /// An empty histogram covering `[-range_ms, range_ms]`.
+    pub fn new(range_ms: i64) -> Self {
+        let range = range_ms.max(0);
+        Self {
+            range,
+            counts: vec![0; (2 * range + 1) as usize],
+            below: 0,
+            above: 0,
+            n: 0,
+            min: i64::MAX,
+            max: i64::MIN,
+        }
+    }
+
+    /// Adds one value.
+    pub fn push(&mut self, v: i64) {
+        self.n += 1;
+        self.min = self.min.min(v);
+        self.max = self.max.max(v);
+        if v < -self.range {
+            self.below += 1;
+        } else if v > self.range {
+            self.above += 1;
+        } else {
+            self.counts[(v + self.range) as usize] += 1;
+        }
+    }
+
+    /// Values added.
+    pub fn len(&self) -> u64 {
+        self.n
+    }
+
+    /// True if nothing was added.
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    /// Smallest and largest values added, exactly.
+    pub fn min_max(&self) -> Option<(i64, i64)> {
+        (self.n > 0).then_some((self.min, self.max))
+    }
+
+    /// Nearest-rank percentile: the smallest value with at least
+    /// `ceil(q * n)` values at or below it, for `q` in `(0, 1]`.
+    pub fn quantile(&self, q: f64) -> Option<Quantile> {
+        if self.n == 0 || !(q > 0.0 && q <= 1.0) {
+            return None;
+        }
+        let rank = ((q * self.n as f64).ceil() as u64).clamp(1, self.n);
+        if rank <= self.below {
+            return Some(Quantile::BelowRange);
+        }
+        let mut seen = self.below;
+        for (i, &c) in self.counts.iter().enumerate() {
+            seen += c;
+            if seen >= rank {
+                return Some(Quantile::Exact(i as i64 - self.range));
+            }
+        }
+        Some(Quantile::AboveRange)
+    }
+}
+
+impl std::fmt::Display for Quantile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Quantile::Exact(v) => write!(f, "{v}"),
+            Quantile::BelowRange => write!(f, "below range"),
+            Quantile::AboveRange => write!(f, "above range"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn histogram_quantiles_match_sorted_nearest_rank() {
+        let mut h = MsHistogram::new(1_000);
+        let mut xs = Vec::new();
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..20_011 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let v = (x % 1_801) as i64 - 900;
+            h.push(v);
+            xs.push(v);
+        }
+        xs.sort_unstable();
+        for q in [0.000_01, 0.01, 0.25, 0.5, 0.9, 0.99, 0.999, 1.0] {
+            let rank = ((q * xs.len() as f64).ceil() as usize).clamp(1, xs.len());
+            assert_eq!(h.quantile(q), Some(Quantile::Exact(xs[rank - 1])), "q={q}");
+        }
+        assert_eq!(h.min_max(), Some((xs[0], xs[xs.len() - 1])));
+        assert_eq!(h.len(), 20_011);
+    }
+
+    #[test]
+    fn histogram_out_of_range_is_counted_not_dropped() {
+        let mut h = MsHistogram::new(10);
+        assert_eq!(h.quantile(0.5), None);
+        for v in [-50, 0, 1, 2, 300] {
+            h.push(v);
+        }
+        assert_eq!(h.len(), 5);
+        assert_eq!(h.min_max(), Some((-50, 300)));
+        assert_eq!(h.quantile(0.2), Some(Quantile::BelowRange));
+        assert_eq!(h.quantile(0.5), Some(Quantile::Exact(1)));
+        assert_eq!(h.quantile(1.0), Some(Quantile::AboveRange));
+        assert_eq!(h.quantile(0.0), None);
+        assert_eq!(h.quantile(1.5), None);
+    }
     use crate::response::Response;
 
     #[test]
