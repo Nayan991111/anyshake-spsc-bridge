@@ -125,3 +125,11 @@ unparseable lines, no gaps or overlaps, no flat channel, packet time within
 5 s of the host's clock, and, at rest with the board level, an accelerometer
 gravity reading of 0.90 to 1.10 g (16 384 counts per g from Observer's
 E-C111G scale).
+
+## 2026-12-14: bench test moves to the family PC
+
+Plan change, nothing bought yet: the first power-on will be a bench test on
+the family Windows 11 PC, which has the USB-A port the kit's cable needs and
+is already on the UPS and the home network, instead of the Mac named in the
+13 Dec entry. Procedure: [bench-test-windows.md](bench-test-windows.md).
+The Raspberry Pi and its card are bought only if that test passes.
