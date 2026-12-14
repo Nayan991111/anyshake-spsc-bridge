@@ -10,7 +10,14 @@
 //! cargo run --release --example bridge_relay -- [--listen 127.0.0.1:30200]
 //!     [--upstream 127.0.0.1:30100] [--seed 1] [--max-chunk 64]
 //!     [--max-delay-ms 40] [--stall-every-s 0] [--stall-ms 0]
-//!     [--once-stall-at-s 0] [--once-stall-ms 0] [--cut-at-s 0] [--cut-for-s 0]
+//!     [--once-stall-at-s 0] [--once-stall-ms 0] [--once-stall-mid]
+//!     [--cut-at-s 0] [--cut-for-s 0]
+//! ```
+//!
+//! `--once-stall-mid` makes the one-off pause fall inside a batch: half of
+//! the next batch is sent, then the pause, then the rest.
+//!
+//! ```text
 //! ```
 //!
 //! Byte order is always preserved; nothing is dropped except what is in
@@ -34,6 +41,7 @@ struct Opts {
     stall_ms: u64,
     once_stall_at_s: u64,
     once_stall_ms: u64,
+    once_stall_mid: bool,
     cut_at_s: u64,
     cut_for_s: u64,
 }
@@ -49,11 +57,16 @@ fn parse() -> Opts {
         stall_ms: 0,
         once_stall_at_s: 0,
         once_stall_ms: 0,
+        once_stall_mid: false,
         cut_at_s: 0,
         cut_for_s: 0,
     };
     let mut args = std::env::args().skip(1);
     while let Some(k) = args.next() {
+        if k == "--once-stall-mid" {
+            o.once_stall_mid = true;
+            continue;
+        }
         let v = args.next().unwrap_or_else(|| usage());
         let n = || v.parse::<u64>().unwrap_or_else(|_| usage());
         match k.as_str() {
@@ -77,7 +90,7 @@ fn parse() -> Opts {
 fn usage() -> ! {
     eprintln!(
         "usage: bridge_relay [--listen A] [--upstream A] [--seed N] [--max-chunk B] \
-         [--max-delay-ms MS] [--stall-every-s S] [--stall-ms MS] [--once-stall-at-s S] [--once-stall-ms MS] [--cut-at-s S] [--cut-for-s S]"
+         [--max-delay-ms MS] [--stall-every-s S] [--stall-ms MS] [--once-stall-at-s S] [--once-stall-ms MS] [--once-stall-mid] [--cut-at-s S] [--cut-for-s S]"
     );
     std::process::exit(2)
 }
@@ -143,7 +156,7 @@ fn relay_down(
                 next_stall = Some(Instant::now() + Duration::from_secs(o.stall_every_s));
             }
         }
-        if once.is_some_and(|t| Instant::now() >= t) {
+        if !o.once_stall_mid && once.is_some_and(|t| Instant::now() >= t) {
             once = None;
             eprintln!(
                 "bridge_relay: one-off stall of {} ms at {:.1} s",
@@ -168,8 +181,27 @@ fn relay_down(
         // (far faster than the station's ~1.4 KB/s) behaves.
         thread::sleep(Duration::from_millis(rng.below(o.max_delay_ms + 1)));
         let mut off = 0;
+        let mut split_at = None;
+        if o.once_stall_mid && n >= 2 && once.is_some_and(|t| Instant::now() >= t) {
+            once = None;
+            split_at = Some(n / 2);
+        }
         while off < n {
-            let len = (1 + rng.below(o.max_chunk as u64) as usize).min(n - off);
+            if split_at == Some(off) {
+                eprintln!(
+                    "bridge_relay: one-off stall of {} ms inside a {n}-byte batch, after byte {off}, at {:.1} s",
+                    o.once_stall_ms,
+                    start.elapsed().as_secs_f64()
+                );
+                thread::sleep(Duration::from_millis(o.once_stall_ms));
+                split_at = None;
+            }
+            let mut len = (1 + rng.below(o.max_chunk as u64) as usize).min(n - off);
+            if let Some(cut) = split_at {
+                if off < cut {
+                    len = len.min(cut - off);
+                }
+            }
             if down.write_all(&buf[off..off + len]).is_err() {
                 return;
             }
