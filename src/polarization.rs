@@ -221,8 +221,19 @@ pub fn spectral_concentration(
 /// stacked. Ground motion appears on both triads and scores near 1; a
 /// disturbance in one sensor's electronics appears on one triad only and
 /// scores near 0. Absolute value, so the two sensors' sign conventions need
-/// not agree. `None` for windows shorter than 3 samples or with no motion.
-pub fn triad_agreement(vel: [&[f64]; 3], acc: [&[f64]; 3], fs: f64, max_lag: usize) -> Option<f64> {
+/// not agree. With `lowpass_hz`, the derivative and the acceleration both
+/// pass the same causal 4th-order Butterworth low-pass first, so the
+/// comparison is made in the band of interest rather than where
+/// differentiation has amplified the velocity sensor's noise. `None` for
+/// windows shorter than 3 samples or with no motion, or for a corner the
+/// filter design refuses.
+pub fn triad_agreement(
+    vel: [&[f64]; 3],
+    acc: [&[f64]; 3],
+    fs: f64,
+    max_lag: usize,
+    lowpass_hz: Option<f64>,
+) -> Option<f64> {
     let len = vel.iter().chain(acc.iter()).map(|c| c.len()).min()?;
     if len < 3 {
         return None;
@@ -230,7 +241,18 @@ pub fn triad_agreement(vel: [&[f64]; 3], acc: [&[f64]; 3], fs: f64, max_lag: usi
     // Derivative of each velocity component on samples 1..len-1, and the
     // acceleration on the same samples, both mean-removed.
     let m = len - 2;
+    let lowpass = match lowpass_hz {
+        Some(fc) => Some(crate::filter::butterworth(4, crate::filter::Band::LowPass, fc, fs).ok()?),
+        None => None,
+    };
     let prep = |x: Vec<f64>| -> Vec<f64> {
+        let x: Vec<f64> = match &lowpass {
+            Some(sections) => {
+                let mut f = crate::filter::Sos::new(sections.clone());
+                x.into_iter().map(|v| f.process(v)).collect()
+            }
+            None => x,
+        };
         let mean = x.iter().sum::<f64>() / x.len() as f64;
         x.into_iter().map(|v| v - mean).collect()
     };
@@ -312,18 +334,26 @@ mod tests {
             })
             .collect();
         let zero = vec![0.0; 512];
-        let r = triad_agreement([&v, &zero, &zero], [&a, &zero, &zero], fs, 5).unwrap();
+        let r = triad_agreement([&v, &zero, &zero], [&a, &zero, &zero], fs, 5, None).unwrap();
         assert!(r > 0.999, "motion {r}");
         // Opposite sign convention on the accelerometer: still agreement.
         let neg: Vec<f64> = a.iter().map(|x| -x).collect();
-        let r = triad_agreement([&v, &zero, &zero], [&neg, &zero, &zero], fs, 5).unwrap();
+        let r = triad_agreement([&v, &zero, &zero], [&neg, &zero, &zero], fs, 5, None).unwrap();
         assert!(r > 0.999, "sign {r}");
         // A step on the velocity triad that the accelerometer does not see.
         let step: Vec<f64> = (0..512).map(|k| if k >= 200 { 1.0 } else { 0.0 }).collect();
-        let r = triad_agreement([&step, &zero, &zero], [&a, &zero, &zero], fs, 5).unwrap();
+        let r = triad_agreement([&step, &zero, &zero], [&a, &zero, &zero], fs, 5, None).unwrap();
         assert!(r < 0.2, "glitch {r}");
         assert_eq!(
-            triad_agreement([&zero, &zero, &zero], [&a, &zero, &zero], fs, 5),
+            triad_agreement([&zero, &zero, &zero], [&a, &zero, &zero], fs, 5, None),
+            None
+        );
+        // Low-passed comparison of the same motion still agrees.
+        let r = triad_agreement([&v, &zero, &zero], [&a, &zero, &zero], fs, 5, Some(27.0)).unwrap();
+        assert!(r > 0.999, "low-passed motion {r}");
+        // An out-of-range corner is refused, not ignored.
+        assert_eq!(
+            triad_agreement([&v, &zero, &zero], [&a, &zero, &zero], fs, 5, Some(200.0)),
             None
         );
     }
