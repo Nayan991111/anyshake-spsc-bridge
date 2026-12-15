@@ -32,6 +32,7 @@ pub mod forwarder;
 pub mod hvsr;
 pub mod noise_models;
 pub mod pipeline;
+pub mod polarization;
 pub mod ppsd;
 pub mod response;
 pub mod ring;
