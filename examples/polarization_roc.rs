@@ -7,6 +7,7 @@
 //! ```text
 //! cargo run --release --example polarization_roc -- [--n 1000]
 //!     [--dev-seed 20261215] [--holdout-seed 20261216] [--csv FILE]
+//!     [--min-struct-rej 90] [--min-glitch-rej 95]
 //! ```
 //!
 //! Synthetic wavefields, 512 samples (2.048 s) at 250 SPS, deterministic for
@@ -62,6 +63,10 @@
 //! 0.30 to 0.95 by 0.05, i in 50, 60, 70, 80 deg) as the combination that
 //! keeps the most body waves while rejecting >= 90 % of structural windows
 //! and >= 95 % of glitches; ties go to the first combination in that order.
+//!
+//! Run 3 is pre-registered in docs/m3/run3-preregistration.md: the same
+//! grid with a selection margin (`--min-struct-rej 92 --min-glitch-rej 97`),
+//! judged on fresh holdout seeds. The defaults reproduce run 2.
 //!
 //! AUC is the Mann-Whitney probability that a random window of the second
 //! class scores higher than one of the first (ties count half), so 0.5 is
@@ -328,8 +333,10 @@ impl Gate {
     }
 }
 
-/// The grid search of the header, on the development rows.
-fn select(rows: &[Row]) -> Option<Gate> {
+/// The grid search of the header, on the development rows. A combination
+/// qualifies when it rejects at least `min_struct` percent of structural
+/// windows and `min_glitch` percent of glitches (run 2: 90 and 95).
+fn select(rows: &[Row], min_struct: usize, min_glitch: usize) -> Option<Gate> {
     let mut best: Option<(usize, Gate)> = None;
     for ai in 2..=19 {
         for ci in 6..=19 {
@@ -341,7 +348,7 @@ fn select(rows: &[Row]) -> Option<Gate> {
                 };
                 let (sk, sn) = g.kept(rows, &STRUCT);
                 let (gk, gn) = g.kept(rows, &[Class::Glitch]);
-                if (sn - sk) * 10 < sn * 9 || (gn - gk) * 20 < gn * 19 {
+                if (sn - sk) * 100 < sn * min_struct || (gn - gk) * 100 < gn * min_glitch {
                     continue;
                 }
                 let (bk, _) = g.kept(rows, &BODY);
@@ -359,6 +366,7 @@ fn main() {
     let (mut dev_seed, mut holdout_seed) = (20_261_215u64, 20_261_216u64);
     let mut csv: Option<String> = None;
     let mut dump: Option<String> = None;
+    let (mut min_struct, mut min_glitch) = (90usize, 95usize);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let v = args.next().unwrap_or_default();
@@ -368,14 +376,20 @@ fn main() {
             "--holdout-seed" => holdout_seed = v.parse().expect("--holdout-seed"),
             "--csv" => csv = Some(v),
             "--dump" => dump = Some(v),
+            "--min-struct-rej" => min_struct = v.parse().expect("--min-struct-rej"),
+            "--min-glitch-rej" => min_glitch = v.parse().expect("--min-glitch-rej"),
             _ => {
-                eprintln!("usage: polarization_roc [--n N] [--dev-seed S] [--holdout-seed S] [--csv FILE] [--dump FILE]");
+                eprintln!("usage: polarization_roc [--n N] [--dev-seed S] [--holdout-seed S] [--csv FILE] [--dump FILE] [--min-struct-rej PCT] [--min-glitch-rej PCT]");
                 std::process::exit(2);
             }
         }
     }
     let dev = population(dev_seed, n);
-    let gate = select(&dev)
+    if min_struct > 100 || min_glitch > 100 {
+        eprintln!("--min-struct-rej and --min-glitch-rej are percentages, 0 to 100");
+        std::process::exit(2);
+    }
+    let gate = select(&dev, min_struct, min_glitch)
         .expect("no gate on the grid meets the rejection constraints on the development seed");
     let rows = population(holdout_seed, n);
     if let Some(path) = &csv {
@@ -474,6 +488,9 @@ fn main() {
     println!(
         "  gate chosen on dev seed {dev_seed}: agreement >= {:.2} and not (concentration >= {:.2} and incidence >= {:.0} deg)",
         gate.a, gate.c, gate.i
+    );
+    println!(
+        "    selected for >= {min_struct} % structural and >= {min_glitch} % glitch rejection on the dev seed"
     );
     for (label, set) in [("dev", &dev), ("holdout", &rows)] {
         print!("    {label:<8}");
