@@ -52,6 +52,11 @@ jobs:
         with:
           toolchain: stable
       - run: cargo test --release --all-targets
+      # Debug build too: integer overflow panics only with debug assertions,
+      # and release silently wraps (an i32 overflow in hvsr test data went
+      # unnoticed in release-only CI until 16 Dec 2026).
+      - name: tests with overflow checks (debug)
+        run: cargo test --all-targets
       - name: README commands run as printed
         run: cargo build --release --bins --examples && tools/readme_check/run.sh
       - run: cargo run --release --example bench

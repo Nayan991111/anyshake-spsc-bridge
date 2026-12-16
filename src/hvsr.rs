@@ -896,13 +896,13 @@ mod tests {
             frequencies: geomspace(0.5, 40.0, 60),
             ..HvsrConfig::default()
         };
-        let x: Vec<f64> = (0..6001)
+        let x: Vec<f64> = (0..6001u64)
             .map(|i| ((i * 7919) % 1013) as f64 - 506.0)
             .collect();
-        let y: Vec<f64> = (0..6001)
+        let y: Vec<f64> = (0..6001u64)
             .map(|i| ((i * 104_729) % 997) as f64 - 498.0)
             .collect();
-        let z: Vec<f64> = (0..6001)
+        let z: Vec<f64> = (0..6001u64)
             .map(|i| ((i * 1_299_709) % 1009) as f64 - 504.0)
             .collect();
         let a = Hvsr::new(100.0, 6001, &cfg)
